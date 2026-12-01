@@ -30,8 +30,7 @@ class HotfixTests(unittest.TestCase):
 
     def snapshot(self, change="-5.25%"):
         now = datetime(2026, 11, 23, 11, 58, tzinfo=risk.TAIPEI)
-        tx = tx_response(change, "2026/11/23", "2026/11/20")
-        tx.content = tx.content.replace(b"202611", b"202612").replace(b"<td>99</td>", b"<td>33919</td>")
+        tx = tx_response(change, "2026/11/23", "2026/11/20", close=33919, contract="202612")
         return existing.OvernightRiskTests().collect(
             now=now, tx=tx,
             us=us_response("2026-11-18,100,100\n2026-11-19,101,99"),

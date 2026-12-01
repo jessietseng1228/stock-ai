@@ -17,15 +17,17 @@ from bs4 import BeautifulSoup
 TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
 NEW_YORK = ZoneInfo("America/New_York")
 TAIFEX_URL = "https://www.taifex.com.tw/cht/3/futDailyMarketExcel?marketCode=1"
+CBOE_SPX_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/SPX_History.csv"
+NASDAQ_COMP_URL = "https://api.nasdaq.com/api/quote/COMP/historical"
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 SOURCES = {
     "tx": ("TAIFEX TX 盤後", "最近月單式合約，期交所盤後漲跌幅（同合約盤後開盤參考價）"),
     "sp500": ("FRED SP500 正規收盤", "相對前一美股交易日正規收盤"),
     "nasdaq": ("FRED NASDAQCOM 正規收盤", "相對前一美股交易日正規收盤"),
 }
-# TWSE、NYSE 和 Nasdaq 公告的全日休市。超出涵蓋年份時停止判定。
+# TWSE、NYSE 和 Nasdaq 公告的全日休市，台股包含已公告的臨時停市。
 TW_HOLIDAYS = {
-    2026: "0101 0212 0213 0216 0217 0218 0219 0220 0227 0403 0406 0501 0619 0925 0928 1009 1026 1225",
+    2026: "0101 0212 0213 0216 0217 0218 0219 0220 0227 0403 0406 0501 0619 0710 0925 0928 1009 1023 1026 1225",
     2027: "0101 0202 0203 0204 0205 0208 0209 0210 0301 0405 0406 0430 0609 0915 0928 1011 1025 1224 1231",
 }
 US_HOLIDAYS = {
@@ -95,7 +97,8 @@ def _fetch_tx(day, previous, now):
     trade_date = date.fromisoformat(attribution[1].replace("/", "-"))
     start = date.fromisoformat(session[1].replace("/", "-"))
     close = datetime.combine(start + timedelta(days=1), time(5), TAIPEI)
-    timestamp = {"market_data_time": close.isoformat(), "trade_date": trade_date.isoformat()}
+    timestamp = {"market_data_time": close.isoformat(), "trade_date": trade_date.isoformat(),
+                 "expected_trade_date": day.isoformat(), "session_start_date": start.isoformat()}
     if trade_date > day or close > now:
         return _source("tx", detail="session_not_complete")
     if trade_date != day or start != previous:
@@ -108,17 +111,28 @@ def _fetch_tx(day, previous, now):
         return _source("tx", detail="night_table_missing", **timestamp)
     for row in table.select("tr"):
         cells = [cell.get_text(strip=True) for cell in row.find_all("td", recursive=False)]
-        if len(cells) == 15 and cells[0] == "TX" and re.fullmatch(r"\d{6}", cells[1]):
+        if (len(cells) == 15 and cells[0] == "TX"
+                and re.fullmatch(r"\d{4}(?:0[1-9]|1[0-2])", cells[1])
+                and cells[1] >= trade_date.strftime("%Y%m")):
+            if cells[1] in contracts:
+                return _source("tx", detail="duplicate_contract", **timestamp)
             contracts[cells[1]] = cells
     if not contracts:
         return _source("tx", detail="contract_missing", **timestamp)
     contract = min(contracts)
     cells = contracts[contract]
-    value, volume = map(_number, (cells[5], cells[8]))
-    change = _tx_change_pct(cells[7])
-    if not value or value < 0 or change is None or not volume or volume < 0 or cells[9] != "-":
+    open_, high, low, value, volume = map(_number, (*cells[2:6], cells[8]))
+    points, change = map(_tx_change_pct, (cells[6], cells[7]))
+    if (None in (open_, high, low, value, volume, points, change)
+            or not 0 < low <= min(open_, value) <= max(open_, value) <= high
+            or volume <= 0 or not volume.is_integer() or cells[9] != "-"):
         return _source("tx", detail="night_close_missing", contract=contract, **timestamp)
-    return _source("tx", "ok", contract=contract, value=value, change_pct=change, **timestamp)
+    reference = value - points
+    if (reference <= 0 or abs(points / reference * 100 - change) > 0.0051
+            or (points < 0 < change) or (change < 0 < points)):
+        return _source("tx", detail="night_change_mismatch", contract=contract, **timestamp)
+    return _source("tx", "ok", contract=contract, value=value, change_pct=change,
+                   change_points=points, reference_value=reference, volume=volume, **timestamp)
 
 
 def _fetch_us(day, previous, now):
@@ -137,14 +151,36 @@ def _fetch_us(day, previous, now):
     if prior is None:
         return {key: _source(key, detail="calendar_unavailable", **dates) for key in keys}
 
+    if _us_close(expected) < datetime.combine(previous, time(15), TAIPEI):
+        results = _fetch_fred(expected, prior, dates)
+        return {key: {**item, "status": "stale", "is_stale": True, "detail": "market_closed",
+                      "value": None, "change_pct": None} for key, item in results.items()}
+    results = _fetch_fred(expected, prior, dates)
+    missing = [key for key, result in results.items() if result["status"] != "ok"]
+    if missing:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {key: pool.submit(_fetch_us_backup, key, expected, prior, dates) for key in missing}
+            for key, future in futures.items():
+                backup = future.result()
+                if backup["status"] == "ok":
+                    backup["primary_detail"] = results[key]["detail"]
+                    results[key] = backup
+                else:
+                    results[key]["backup"] = backup
+    return results
+
+
+def _fetch_fred(expected, prior, dates):
+    keys = {"sp500": "SP500", "nasdaq": "NASDAQCOM"}
     try:
         response = requests.get(FRED_URL, params={
             "id": "SP500,NASDAQCOM", "cosd": (prior - timedelta(days=14)).isoformat(),
             "coed": expected.isoformat(),
         }, timeout=4)
         response.raise_for_status()
-    except requests.RequestException:
-        return {key: _source(key, detail="network_error", **dates) for key in keys}
+    except requests.RequestException as exc:
+        http = getattr(getattr(exc, "response", None), "status_code", None)
+        return {key: _source(key, detail="network_error", http_status=http, **dates) for key in keys}
     observations = {}
     try:
         reader = csv.DictReader(StringIO(response.text))
@@ -152,6 +188,8 @@ def _fetch_us(day, previous, now):
             raise ValueError("Missing date column")
         for row in reader:
             observed = date.fromisoformat(row["observation_date"])
+            if observed in observations:
+                raise ValueError("Duplicate FRED date")
             if observed <= expected:
                 observations[observed] = row
     except (ValueError, TypeError, KeyError, csv.Error):
@@ -172,17 +210,65 @@ def _fetch_us(day, previous, now):
             **dates, "latest_available_trade_date": latest.isoformat(),
             "market_data_time": close.isoformat(), "trade_date": latest.isoformat(),
         }
-        if latest != expected or close < datetime.combine(previous, time(15), TAIPEI):
-            detail = "source_delayed" if latest != expected else "market_closed"
-            results[key] = _source(key, "stale", detail=detail, **timestamp)
+        if latest != expected:
+            results[key] = _source(key, "stale", detail="source_delayed", **timestamp)
             continue
         base = _number(observations.get(prior, {}).get(column))
         value = _number(observations[latest][column])
         results[key] = (
-            _source(key, "ok", value=value, change_pct=round((value / base - 1) * 100, 3), **timestamp)
+            _source(key, "ok", value=value, previous_close=base, previous_trade_date=prior.isoformat(),
+                    change_pct=round((value / base - 1) * 100, 3), **timestamp)
             if base and base > 0 else _source(key, detail="previous_close_missing", **timestamp)
         )
     return results
+
+
+def _fetch_us_backup(key, expected, prior, dates):
+    """Use daily cash index closes, including the provider's previous close."""
+    name = {"sp500": "Cboe SPX 正規收盤", "nasdaq": "Nasdaq Composite 正規收盤"}[key]
+    source = _source(key, source=name, **dates)
+    try:
+        if key == "sp500":
+            response = requests.get(CBOE_SPX_URL, timeout=4)
+            response.raise_for_status()
+            rows = ((row["DATE"], row["SPX"]) for row in csv.DictReader(StringIO(response.text)))
+            date_format = "%m/%d/%Y"
+        else:
+            response = requests.get(NASDAQ_COMP_URL, params={
+                "assetclass": "index", "fromdate": (prior - timedelta(days=4)).isoformat(),
+                "todate": (expected + timedelta(days=1)).isoformat(),
+            }, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                        "Accept": "application/json,text/plain,*/*", "Origin": "https://www.nasdaq.com"}, timeout=4)
+            response.raise_for_status()
+            payload = response.json()
+            if payload["status"]["rCode"] != 200 or payload["data"]["symbol"] != "COMP":
+                raise ValueError("Unexpected Nasdaq response")
+            rows = ((row["date"], row["close"]) for row in payload["data"]["tradesTable"]["rows"])
+            date_format = "%m/%d/%Y"
+
+        observations = {}
+        for raw_date, raw_close in rows:
+            day = datetime.strptime(raw_date, date_format).date()
+            if day not in (expected, prior):
+                continue
+            close = _number(raw_close)
+            if day in observations or not close or close <= 0:
+                raise ValueError("Invalid cash close")
+            observations[day] = close
+    except requests.RequestException as exc:
+        http = getattr(getattr(exc, "response", None), "status_code", None)
+        return {**source, "detail": "network_error", "http_status": http}
+    except (ValueError, TypeError, KeyError, AttributeError, csv.Error):
+        return {**source, "detail": "invalid_response"}
+    latest = max(observations, default=None)
+    if latest:
+        source.update(latest_available_trade_date=latest.isoformat(), trade_date=latest.isoformat(),
+                      market_data_time=_us_close(latest).isoformat())
+    if expected not in observations or prior not in observations:
+        return {**source, "detail": "close_missing" if expected not in observations else "previous_close_missing"}
+    value, base = observations[expected], observations[prior]
+    return {**source, "status": "ok", "value": value, "previous_close": base,
+            "previous_trade_date": prior.isoformat(), "change_pct": round((value / base - 1) * 100, 3)}
 
 
 def _usable_source(item):
@@ -279,6 +365,7 @@ def format_overnight_summary(risk):
             item.get("detail"), "資料過期" if item["is_stale"] else "不可用"
         )
         contract = f" TX{item['contract']}" if item.get("contract") else ""
-        lines.append(f"{labels[key]}{contract} {change}{suffix}")
+        provider = item["source"].split(" ", 1)[0]
+        lines.append(f"{labels[key]}{contract} {change}{suffix}｜{provider}")
     lines.append("開盤風險觀測｜非買賣訊號")
     return "\n".join(lines)

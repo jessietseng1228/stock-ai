@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Dict, List, Optional
 import os
 import re
 import math
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
+from threading import BoundedSemaphore, Lock
+from time import monotonic
 
 import requests
 import yfinance as yf
+from yfinance import shared as yf_shared
 
-from stock import _build_data_from_values, display_symbol
+from stock import build_valid_stock_data, display_symbol
+from market_quotes import (failure_reason, frame_quote, quote_metadata, quote_result,
+                           quote_session, recover_quote)
+from overnight_risk import TW_HOLIDAYS, _previous_trading_day, _trading_day
 from supabase_db import (
     save_market_top5, get_market_top5, get_market_top5_meta,
     save_ai_recommend_history, get_completed_ai_learning_history
@@ -28,8 +34,17 @@ DEFAULT_CANDIDATE_LIMIT = max(20, int(os.getenv("TOP5_CANDIDATE_LIMIT", "60")))
 DEFAULT_STORE_COUNT = max(5, int(os.getenv("TOP5_STORE_COUNT", "20")))
 MIN_TURNOVER = max(0, int(os.getenv("TOP5_MIN_TURNOVER", "100000000")))
 YF_PERIOD = os.getenv("TOP5_YF_PERIOD", "3mo")
-YF_TIMEOUT = max(10, int(os.getenv("TOP5_YF_TIMEOUT", "25")))
-CHART_WORKERS = 8
+YF_TIMEOUT = max(1, min(4, int(os.getenv("TOP5_YF_TIMEOUT", "4"))))
+CHART_WORKERS = 4
+FALLBACK_LIMIT = 16
+QUOTE_SECONDS = 24
+BATCH_SECONDS = 12
+SCAN_READ_SECONDS = 27
+_INPUT_POOL = ThreadPoolExecutor(max_workers=3)
+_INPUT_SLOTS = BoundedSemaphore(3)
+_BATCH_LOCK = Lock()
+_QUOTE_POOL = ThreadPoolExecutor(max_workers=CHART_WORKERS + 1)
+_QUOTE_SLOTS = BoundedSemaphore(CHART_WORKERS + 1)
 
 
 TOP5_ALLOWED_DECISIONS = {"🟢 可分批布局", "🔵 突破確認後布局"}
@@ -88,14 +103,17 @@ def _is_common_stock(code: str, name: str = "") -> bool:
     return not any(word in name.upper() for word in bad_words)
 
 
-def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None) -> List[Dict]:
+def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None,
+                      expected=None, source_dates=None) -> List[Dict]:
     if source_status is not None:
         source_status["twse"] = "error"
     url = "https://www.twse.com.tw/exchangeReport/MI_INDEX"
     params = {"response": "json", "type": "ALLBUT0999"}
+    if expected:
+        params["date"] = expected.strftime("%Y%m%d")
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=15)
+        response = requests.get(url, params=params, headers=headers, timeout=3)
         response.raise_for_status()
         payload = response.json()
     except Exception:
@@ -106,6 +124,13 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     if str(payload.get("stat", "")).strip() == "很抱歉，沒有符合條件的資料!":
         if source_status is not None:
             source_status["twse"] = "empty"
+        return []
+    actual = _exchange_trade_date(payload.get("date"))
+    if source_dates is not None:
+        source_dates["twse"] = actual.isoformat() if actual else None
+    if expected and actual != expected:
+        if source_status is not None:
+            source_status["twse"] = "stale" if actual else "date_unverified"
         return []
     tables = payload.get("tables")
     if not isinstance(tables, list):
@@ -147,13 +172,25 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     return rows
 
 
-def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None) -> List[Dict]:
+def _exchange_trade_date(value):
+    raw = str(value or "")
+    if not re.fullmatch(r"\d{7,8}", raw):
+        return None
+    try:
+        year = int(raw[:-4]) + (1911 if len(raw) == 7 else 0)
+        return date(year, int(raw[-4:-2]), int(raw[-2:]))
+    except ValueError:
+        return None
+
+
+def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None,
+                      expected=None, source_dates=None) -> List[Dict]:
     if source_status is not None:
         source_status["tpex"] = "error"
     url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
-        response = requests.get(url, headers=headers, timeout=15)
+        response = requests.get(url, headers=headers, timeout=3)
         response.raise_for_status()
         payload = response.json()
     except Exception:
@@ -161,6 +198,21 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
 
     if not isinstance(payload, list):
         return []
+    if expected and payload:
+        by_date = {}
+        for item in payload:
+            if isinstance(item, dict):
+                observed = _exchange_trade_date(item.get("Date"))
+                if observed and observed <= expected:
+                    by_date.setdefault(observed, []).append(item)
+        actual = max(by_date, default=None)
+        if source_dates is not None:
+            source_dates["tpex"] = actual.isoformat() if actual else None
+        if actual != expected:
+            if source_status is not None:
+                source_status["tpex"] = "stale" if actual else "date_unverified"
+            return []
+        payload = by_date[expected]
     if source_status is not None:
         source_status["tpex"] = "ok" if payload else "empty"
     if raw_counts is not None:
@@ -184,10 +236,12 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     return rows
 
 
-def get_market_universe(diagnostics: Optional[Dict] = None) -> List[Dict]:
+def get_market_universe(diagnostics: Optional[Dict] = None, expected=None) -> List[Dict]:
     raw_counts = Counter(twse=0, tpex=0) if diagnostics is not None else None
     source_status = {} if diagnostics is not None else None
-    rows = fetch_twse_quotes(raw_counts, source_status) + fetch_tpex_quotes(raw_counts, source_status)
+    source_dates = {"twse": None, "tpex": None} if diagnostics is not None else None
+    rows = fetch_twse_quotes(raw_counts, source_status, expected, source_dates)
+    rows += fetch_tpex_quotes(raw_counts, source_status, expected, source_dates)
     counts = Counter(invalid_or_duplicate=0, turnover_excluded=0)
     seen = set()
     clean: List[Dict] = []
@@ -211,6 +265,7 @@ def get_market_universe(diagnostics: Optional[Dict] = None) -> List[Dict]:
             "count": len(clean),
             "min_turnover": MIN_TURNOVER,
             "source_fetch_status": source_status,
+            "source_trade_dates": source_dates,
         }
     return sorted(clean, key=lambda item: item.get("turnover", 0), reverse=True)
 
@@ -221,108 +276,94 @@ def _yf_ticker(row: Dict) -> str:
     return f"{row['symbol']}{suffix}"
 
 
-def _clean_numeric(values) -> List[float]:
-    cleaned: List[float] = []
-    for value in values:
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(number):
-            cleaned.append(number)
-    return cleaned
+def _scan_universe(expected):
+    diagnostics = {}
+    return get_market_universe(diagnostics, expected), diagnostics
 
 
-def _extract_series(batch, ticker: str, field: str) -> List[float]:
-    """相容 yfinance 不同版本的單層／多層欄位格式。"""
-    if batch is None or getattr(batch, "empty", True):
-        return []
-
-    try:
-        columns = batch.columns
-        if getattr(columns, "nlevels", 1) <= 1:
-            if field not in columns:
-                return []
-            return _clean_numeric(batch[field].tolist())
-
-        # yfinance 可能回 (Ticker, Price) 或 (Price, Ticker)，不依賴固定層級順序。
-        for column in columns:
-            parts = [str(part) for part in column]
-            if ticker in parts and field in parts:
-                return _clean_numeric(batch[column].tolist())
-
-        # group_by=ticker 時通常可直接 batch[ticker][field]。
-        try:
-            frame = batch[ticker]
-            if field in frame.columns:
-                return _clean_numeric(frame[field].tolist())
-        except Exception:
-            pass
-
-        return []
-    except Exception:
-        return []
-
-
-
-
-def _fetch_yahoo_chart(ticker: str) -> Optional[Dict]:
-    """yfinance 批次無資料時的備援；直接讀 Yahoo Chart JSON。"""
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-    params = {"range": YF_PERIOD, "interval": "1d"}
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"}
-    try:
-        response = requests.get(url, params=params, headers=headers, timeout=12)
-        response.raise_for_status()
-        payload = response.json()
-        result = payload.get("chart", {}).get("result") or []
-        if not result:
-            return None
-        quote = (result[0].get("indicators", {}).get("quote") or [{}])[0]
-        closes = _clean_numeric(quote.get("close") or [])
-        volumes = _clean_numeric(quote.get("volume") or [])
-        highs = _clean_numeric(quote.get("high") or [])
-        lows = _clean_numeric(quote.get("low") or [])
-        if not closes:
-            return None
-        return {"closes": closes, "volumes": volumes, "highs": highs, "lows": lows}
-    except Exception:
+def _submit_job(pool, slots, fn, *args):
+    if not slots.acquire(blocking=False):
         return None
+    try:
+        future = pool.submit(fn, *args)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _: slots.release())
+    return future
 
 
-def _fallback_chart_batch(candidates: List[Dict]) -> Dict[str, Dict]:
-    """平行抓取備援行情，避免逐檔等待造成 Render timeout。"""
-    results: Dict[str, Dict] = {}
-    if not candidates:
-        return results
-    workers = min(CHART_WORKERS, len(candidates))
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(_fetch_yahoo_chart, _yf_ticker(row)): _yf_ticker(row) for row in candidates}
-        for future in as_completed(futures):
-            ticker = futures[future]
-            try:
-                data = future.result()
-            except Exception:
-                data = None
-            if data:
-                results[ticker] = data
-    return results
+def _batch_download(candidates):
+    # yfinance 0.2.x keeps shared batch state. Prevent overlapping downloads.
+    with _BATCH_LOCK:
+        frame = yf.download(
+            tickers=[_yf_ticker(row) for row in candidates], period=YF_PERIOD,
+            interval="1d", group_by="ticker", auto_adjust=False, progress=False,
+            threads=CHART_WORKERS, timeout=YF_TIMEOUT,
+        )
+        # The pinned yfinance version logs and suppresses per-ticker failures.
+        if frame is not None:
+            frame.attrs["quote_errors"] = {}
+            for ticker, raw in yf_shared._ERRORS.copy().items():
+                exception = re.match(r"([A-Za-z_][A-Za-z_0-9]*)\(", raw)
+                http = re.search(r"HTTP(?: Error)?\s+(\d{3})\b", raw, flags=re.I)
+                frame.attrs["quote_errors"][ticker] = (
+                    f"http_{http[1]}" if http else exception[1] if exception else "download_error")
+        return frame
 
-def _batch_download(candidates: List[Dict]):
+
+def _load_scan_quotes(candidates, expected, session, deadline):
+    started = monotonic()
+    deadline = min(deadline, started + QUOTE_SECONDS)
     tickers = [_yf_ticker(row) for row in candidates]
-    if not tickers:
-        return None
-    return yf.download(
-        tickers=tickers,
-        period=YF_PERIOD,
-        interval="1d",
-        group_by="ticker",
-        auto_adjust=False,
-        progress=False,
-        threads=True,
-        timeout=YF_TIMEOUT,
-    )
-
+    batch = None
+    batch_error = None
+    future = _submit_job(_QUOTE_POOL, _QUOTE_SLOTS, _batch_download, candidates) if candidates and expected else None
+    if future:
+        try:
+            batch = future.result(timeout=min(BATCH_SECONDS, max(0, deadline - monotonic())))
+        except Exception as exc:
+            batch_error = failure_reason(exc)
+            future.cancel()
+    elif tickers:
+        batch_error = "worker_busy" if expected else "calendar_unavailable"
+    per_ticker_errors = getattr(batch, "attrs", {}).get("quote_errors", {})
+    attempts = {
+        ticker: [quote_result("yfinance", expected, session, reason=batch_error or per_ticker_errors[ticker])
+                 if batch_error or ticker in per_ticker_errors else frame_quote(batch, ticker, expected, session)]
+        for ticker in tickers
+    }
+    missing = [ticker for ticker in tickers if not attempts[ticker][0]["valid"]]
+    recovered = set()
+    attempted = set()
+    if expected:
+        for offset in range(0, min(FALLBACK_LIMIT, len(missing)), CHART_WORKERS):
+            if monotonic() >= deadline:
+                break
+            workers = {}
+            for ticker in missing[offset:min(offset + CHART_WORKERS, FALLBACK_LIMIT)]:
+                future = _submit_job(_QUOTE_POOL, _QUOTE_SLOTS, recover_quote,
+                                     ticker, expected, session, deadline, YF_PERIOD)
+                if future:
+                    workers[future] = ticker
+                    attempted.add(ticker)
+            done, pending = wait(workers, timeout=max(0, deadline - monotonic()))
+            for future in done:
+                ticker = workers[future]
+                try:
+                    attempts[ticker].extend(future.result())
+                except Exception as exc:
+                    attempts[ticker].append(quote_result("fallback", expected, session, reason=failure_reason(exc)))
+                if attempts[ticker][-1]["valid"]:
+                    recovered.add(ticker)
+            for future in pending:
+                future.cancel()
+                attempts[workers[future]].append(quote_result(
+                    "fallback", expected, session, reason="deadline_exceeded"))
+    counts = Counter(batch_success=len(tickers) - len(missing), batch_failure=len(missing),
+                     fallback_success=len(recovered), fallback_failure=len(attempted - recovered),
+                     fallback_not_attempted=len(missing) - len(attempted))
+    return batch, attempts, counts, round(monotonic() - started, 3)
 
 
 def _extract_yf_taiex_history(frame) -> tuple[List[float], List[str]]:
@@ -350,10 +391,14 @@ def _extract_yf_taiex_history(frame) -> tuple[List[float], List[str]]:
         for idx, value in closes_series.items():
             try:
                 value = float(value)
-                if math.isnan(value) or value <= 0:
+                if not math.isfinite(value) or value <= 0:
                     continue
                 dt = idx.to_pydatetime() if hasattr(idx, "to_pydatetime") else idx
-                date_text = dt.strftime("%Y-%m-%d") if hasattr(dt, "strftime") else str(idx)[:10]
+                if not isinstance(dt, datetime):
+                    return [], []
+                if dt.tzinfo:
+                    dt = dt.astimezone(TAIPEI_TZ)
+                date_text = dt.date().isoformat()
                 values.append(value)
                 dates.append(date_text)
             except Exception:
@@ -408,7 +453,7 @@ def _fetch_taiex_from_twse(months: int = 6) -> tuple[List[float], List[str], str
                 url,
                 params={"date": date_param, "response": "json"},
                 headers=headers,
-                timeout=YF_TIMEOUT,
+                timeout=min(YF_TIMEOUT, 3),
             )
             resp.raise_for_status()
             payload = resp.json()
@@ -435,8 +480,41 @@ def _fetch_taiex_from_twse(months: int = 6) -> tuple[List[float], List[str], str
     return closes, dates, ";".join(errors[-3:])
 
 
-def detect_market_regime() -> Dict:
-    """v21.0.1: TAIEX regime with Yahoo -> Ticker.history -> official TWSE fallback."""
+def _closed_taiex(closes, dates, expected):
+    by_day = {}
+    try:
+        for close, stamp in zip(closes, dates, strict=True):
+            day = date.fromisoformat(stamp)
+            if expected is None or day > expected or day.weekday() >= 5:
+                continue
+            if day.year in TW_HOLIDAYS and not _trading_day(day, TW_HOLIDAYS):
+                continue
+            if day in by_day or not math.isfinite(close) or close <= 0:
+                return [], []
+            by_day[day] = close
+    except (ValueError, TypeError):
+        return [], []
+    days = sorted(by_day)
+    return [by_day[day] for day in days], [day.isoformat() for day in days]
+
+
+def _taiex_ready(dates, expected):
+    if not expected or len(dates) < 60 or dates[-1] != expected.isoformat():
+        return False
+    cursor = expected
+    for stamp in reversed(dates[-60:]):
+        if cursor is None:
+            break
+        if stamp != cursor.isoformat():
+            return False
+        cursor = _previous_trading_day(cursor, TW_HOLIDAYS)
+    return True
+
+
+def detect_market_regime(expected=None) -> Dict:
+    """TAIEX regime on completed trading sessions."""
+    if expected is None:
+        expected, _ = quote_session()
     closes: List[float] = []
     dates: List[str] = []
     source = ""
@@ -444,11 +522,16 @@ def detect_market_regime() -> Dict:
 
     # 1) Existing Yahoo batch path.
     try:
-        frame = yf.download(
-            tickers="^TWII", period="1y", interval="1d", auto_adjust=False,
-            progress=False, threads=False, timeout=YF_TIMEOUT,
-        )
-        closes, dates = _extract_yf_taiex_history(frame)
+        if not _BATCH_LOCK.acquire(blocking=False):
+            raise FutureTimeout
+        try:
+            frame = yf.download(
+                tickers="^TWII", period="1y", interval="1d", auto_adjust=False,
+                progress=False, threads=False, timeout=min(YF_TIMEOUT, 3),
+            )
+        finally:
+            _BATCH_LOCK.release()
+        closes, dates = _closed_taiex(*_extract_yf_taiex_history(frame), expected)
         if closes:
             source = "yfinance.download"
         else:
@@ -457,11 +540,11 @@ def detect_market_regime() -> Dict:
         source_notes.append(f"yfinance.download={type(exc).__name__}")
 
     # 2) Yahoo's alternate history path. Some Render/Yahoo combinations fail only on download().
-    if len(closes) < 60:
+    if not _taiex_ready(dates, expected):
         try:
-            frame = yf.Ticker("^TWII").history(period="1y", interval="1d", auto_adjust=False)
-            alt_closes, alt_dates = _extract_yf_taiex_history(frame)
-            if len(alt_closes) > len(closes):
+            frame = yf.Ticker("^TWII").history(period="1y", interval="1d", auto_adjust=False, timeout=3)
+            alt_closes, alt_dates = _closed_taiex(*_extract_yf_taiex_history(frame), expected)
+            if _taiex_ready(alt_dates, expected) or (alt_dates[-1:] >= dates[-1:] and len(alt_closes) > len(closes)):
                 closes, dates = alt_closes, alt_dates
                 source = "yfinance.Ticker.history"
             if not alt_closes:
@@ -471,18 +554,20 @@ def detect_market_regime() -> Dict:
 
     # 3) Official TWSE monthly history. This also naturally handles weekends/holidays by
     #    ending on the latest available trading date rather than requiring today's date.
-    if len(closes) < 60:
+    if not _taiex_ready(dates, expected):
         twse_closes, twse_dates, twse_error = _fetch_taiex_from_twse(months=6)
-        if len(twse_closes) > len(closes):
+        twse_closes, twse_dates = _closed_taiex(twse_closes, twse_dates, expected)
+        if _taiex_ready(twse_dates, expected) or (twse_dates[-1:] >= dates[-1:] and len(twse_closes) > len(closes)):
             closes, dates = twse_closes, twse_dates
             source = "TWSE.MI_5MINS_HIST"
         if twse_error:
             source_notes.append(f"TWSE:{twse_error}")
 
-    if len(closes) < 60:
+    if not _taiex_ready(dates, expected):
         return {
             "regime": "UNKNOWN",
-            "reason": f"TAIEX資料不足({len(closes)}日)",
+            "reason": f"TAIEX資料不足或未更新({len(closes)}日)",
+            "expected_trade_date": expected.isoformat() if expected else None,
             "close": round(float(closes[-1]), 2) if closes else 0,
             "market_data_date": dates[-1] if dates else None,
             "source": source or "NONE",
@@ -518,7 +603,7 @@ def detect_market_regime() -> Dict:
         "source_notes": source_notes,
     }
 
-def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True) -> Dict:
+def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *, force: bool = False) -> Dict:
     """從高成交值候選池批次抓歷史行情，產生 Top5。"""
     scan_date = today_taipei()
     requested_limit = max(5, min(int(limit or DEFAULT_CANDIDATE_LIMIT), 150))
@@ -527,57 +612,54 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True) ->
         "all_exclusions": Counter(),
         "decision_types": Counter(),
     }
-    universe = get_market_universe(diagnostics)
+    expected, session = quote_session()
+    deadline = monotonic() + SCAN_READ_SECONDS
+    universe_future = _submit_job(_INPUT_POOL, _INPUT_SLOTS, _scan_universe, expected)
+    learning_future = _submit_job(_INPUT_POOL, _INPUT_SLOTS, get_completed_ai_learning_history, 2000)
+    regime_future = _submit_job(_INPUT_POOL, _INPUT_SLOTS, detect_market_regime, expected)
+    input_errors = {}
+
+    def read_input(future, key, default, timeout_at):
+        if future is None:
+            input_errors[key] = "worker_busy"
+            return default
+        try:
+            return future.result(timeout=max(0, timeout_at - monotonic()))
+        except Exception as exc:
+            future.cancel()
+            input_errors[key] = failure_reason(exc)
+            return default
+
+    universe, universe_info = read_input(universe_future, "universe", ([], {}), min(deadline, monotonic() + 7))
+    diagnostics.update(universe_info or {"universe": {
+        "source_fetch_status": {"twse": "unavailable", "tpex": "unavailable"},
+        "source_trade_dates": {"twse": None, "tpex": None},
+    }})
     candidates = universe[:requested_limit]
     rows: List[Dict] = []
-    learning_rows = get_completed_ai_learning_history(limit=2000)
+    batch, attempts, quotes, quote_elapsed = _load_scan_quotes(candidates, expected, session, deadline)
+    learning_rows = read_input(learning_future, "learning_history", [], deadline)
     learning_profile = build_learning_profile(learning_rows)
-    regime_info = detect_market_regime()
-
-    batch = _batch_download(candidates)
-    batch_is_empty = bool(batch is None or getattr(batch, "empty", True))
-    batch_closes = {
-        ticker: _extract_series(batch, ticker, "Close")
-        for ticker in map(_yf_ticker, candidates)
-    }
-    fallback_candidates = candidates if batch_is_empty else []
-    if not batch_is_empty and not save:
-        # 部分批次失敗只在預覽補抓，最多一輪並行請求。
-        fallback_candidates = [row for row in candidates if not batch_closes[_yf_ticker(row)]][:CHART_WORKERS]
-    fallback_tickers = {_yf_ticker(row) for row in fallback_candidates}
-    fallback_data = _fallback_chart_batch(fallback_candidates) if fallback_candidates or batch_is_empty else {}
-    quotes = Counter(
-        batch_success=0, batch_failure=0, fallback_success=0,
-        fallback_failure=0, fallback_not_attempted=0,
-    )
+    regime_info = read_input(regime_future, "market_regime", {}, deadline)
+    batch_is_empty = not quotes["batch_success"]
     missing_fields = Counter()
+    source_counts = Counter()
+    failed_count = 0
 
     for quote in candidates:
         code = quote["symbol"]
         ticker = _yf_ticker(quote)
-        closes = batch_closes[ticker]
-        volumes = _extract_series(batch, ticker, "Volume")
-        highs = _extract_series(batch, ticker, "High")
-        lows = _extract_series(batch, ticker, "Low")
-        quotes["batch_success" if closes else "batch_failure"] += 1
-        if ticker in fallback_tickers:
-            quotes["fallback_success" if ticker in fallback_data else "fallback_failure"] += 1
-        elif not closes:
-            quotes["fallback_not_attempted"] += 1
-        if not closes and ticker in fallback_data:
-            closes = fallback_data[ticker].get("closes", [])
-            volumes = fallback_data[ticker].get("volumes", [])
-            highs = fallback_data[ticker].get("highs", [])
-            lows = fallback_data[ticker].get("lows", [])
-        missing_fields.update(
-            field for field, values in (("close", closes), ("volume", volumes), ("high", highs), ("low", lows))
-            if not values
-        )
-        data = _build_data_from_values(ticker, closes, volumes, highs, lows)
+        result = attempts[ticker][-1]
+        data = build_valid_stock_data(ticker, result)
         if not data:
-            reason = "no_quotes" if not closes else "technical_data_insufficient"
+            failed_count += 1
+            reason = ("technical_data_insufficient" if any(item["trade_date"] for item in attempts[ticker])
+                      else "no_quotes")
             _record_exclusions(diagnostics, [(True, reason, reason)])
+            if reason == "no_quotes":
+                missing_fields.update(("open", "high", "low", "close", "volume"))
             continue
+        source_counts[result["source"]] += 1
 
         price = float(data.get("price", 0) or 0)
         change_pct = float(data.get("change_pct", 0) or 0)
@@ -623,12 +705,39 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True) ->
     eligible_rows = [item for item in rows if item.get("top5_eligible")]
     excluded_rows = [item for item in rows if not item.get("top5_eligible")]
     stored_rows = eligible_rows[:DEFAULT_STORE_COUNT]
-    saved_count = save_market_top5(scan_date, stored_rows) if save else 0
-    history_result = save_ai_recommend_history(scan_date, stored_rows, limit=5) if save else {"saved_count": 0}
+    universe_status = diagnostics.get("universe", {}).get("source_fetch_status", {})
+    complete = (bool(candidates) and not failed_count and not input_errors
+                and universe_status == {"twse": "ok", "tpex": "ok"})
+    # Publish only a complete scan. A partial result can still be inspected in preview.
+    publish = save and complete and session != "session_not_complete"
+    saved_count = 0
+    status = "ok" if complete and (not save or publish) else "insufficient_data"
+    write_error = None
+    if publish:
+        try:
+            saved_count = save_market_top5(scan_date, stored_rows, force=force)
+        except Exception as exc:
+            status = "snapshot_write_error"
+            write_error = failure_reason(exc)
+        else:
+            if saved_count is None:
+                status = "already_locked"
+                stored_rows = get_market_top5(scan_date, limit=5)
+    snapshot_written = publish and status == "ok"
+    history_result = (save_ai_recommend_history(scan_date, stored_rows, limit=5)
+                      if snapshot_written else {"saved_count": 0})
     diagnostics.update({
         "candidate_count": len(candidates),
         "outside_candidate_limit": len(universe) - len(candidates),
         "quotes": quotes,
+        "quote_elapsed_seconds": quote_elapsed,
+        "scan_input_errors": input_errors,
+        "quote_sources": source_counts,
+        "quote_attempts": {ticker: list(map(quote_metadata, tried)) for ticker, tried in attempts.items()},
+        "expected_trade_date": expected.isoformat() if expected else None,
+        "quote_session": session,
+        "snapshot_written": snapshot_written,
+        "snapshot_write_error": write_error,
         "missing_quote_fields": missing_fields,
         "technical_data_insufficient_count": (
             diagnostics["primary_exclusions"]["no_quotes"]
@@ -639,15 +748,15 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True) ->
     })
 
     return {
-        "status": "ok",
+        "status": status,
         "scan_date": scan_date,
         "diagnostics": diagnostics,
         "universe_count": len(universe),
         "candidate_count": len(candidates),
         "scored_count": len(rows),
-        "eligible_count": len(eligible_rows),
+        "eligible_count": len(stored_rows) if status == "already_locked" else len(eligible_rows),
         "excluded_count": len(excluded_rows),
-        "saved_count": saved_count,
+        "saved_count": saved_count or 0,
         "history_saved_count": history_result.get("saved_count", 0),
         "history_error": history_result.get("error"),
         "history_warning": history_result.get("warning"),
@@ -667,11 +776,11 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True) ->
         "market_regime_meta": regime_info,
         "decision_engine_version": DECISION_ENGINE_VERSION,
         "batch_empty": batch_is_empty,
-        "fallback_count": len(fallback_data),
+        "fallback_count": quotes["fallback_success"],
         "score_version": SCORE_VERSION,
         "batch_rows": int(getattr(batch, "shape", (0, 0))[0]) if batch is not None else 0,
         "batch_columns": int(getattr(batch, "shape", (0, 0))[1]) if batch is not None else 0,
-        "top5": stored_rows[:5],
+        "top5": stored_rows[:5] if not save or status in {"ok", "already_locked"} else [],
         "excluded_preview": [
             {
                 "symbol": item.get("symbol"),

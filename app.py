@@ -17,7 +17,7 @@ from supabase_db import (
 )
 from report import (
     build_morning_report,
-    build_watchlist_report,
+    build_watchlist_flex,
     build_top5_report,
     build_single_analysis,
     build_morning_flex,
@@ -36,7 +36,7 @@ from overnight_risk import get_overnight_risk
 
 app = Flask(__name__)
 
-VERSION = "v21.3.1"
+VERSION = "v21.4.1"
 
 STATE_ADD = "WAIT_ADD_STOCK"
 STATE_DELETE = "WAIT_DELETE_STOCK"
@@ -130,7 +130,8 @@ def handle_line_event(event: dict) -> None:
     if text in CMD_LIST:
         clear_user_state(user_id)
         stocks = get_user_stocks(user_id)
-        reply_text(reply_token, build_watchlist_report(stocks))
+        alt, flex, fallback = build_watchlist_flex(stocks)
+        reply_flex(reply_token, alt, flex, fallback)
         return
 
     if text in CMD_ADD:
@@ -219,7 +220,7 @@ def manual_push_morning_report():
 
 def _scan_response(result: dict, job: str, mode: str, locked: bool = False):
     return jsonify({
-        "status": "ok",
+        "status": result.get("status", "ok"),
         "version": VERSION,
         "job": job,
         "mode": mode,
@@ -252,7 +253,7 @@ def _scan_response(result: dict, job: str, mode: str, locked: bool = False):
         "market_regime_meta": result.get("market_regime_meta"),
         "decision_engine_version": result.get("decision_engine_version"),
         "message": result.get("message"),
-        **({"diagnostics": result["diagnostics"]} if mode == "preview" else {}),
+        **({"diagnostics": result["diagnostics"]} if "diagnostics" in result else {}),
     })
 
 
@@ -289,8 +290,17 @@ def scan_top5_cron():
         }
         return _scan_response(result, "scan_top5_cron", "official", locked=True)
 
-    result = scan_market_top5(limit=limit or 60, save=True)
-    result["message"] = "正式 Top5 已建立並鎖定。" if not force else "已使用 force=1 強制重算正式 Top5。"
+    result = scan_market_top5(limit=limit or 60, save=True, force=force)
+    if result.get("status") in {"insufficient_data", "snapshot_write_error"}:
+        result["message"] = ("行情資料不足，本次未建立或覆蓋正式 Top5。"
+                             if result["status"] == "insufficient_data"
+                             else "正式 Top5 寫入失敗，請檢查資料庫及掃描診斷。")
+        return _scan_response(result, "scan_top5_cron", "official_force" if force else "official",
+                              locked=bool(status.get("has_result")))
+    if result.get("status") == "already_locked":
+        result["message"] = "今日正式 Top5 已由另一個掃描鎖定。"
+    else:
+        result["message"] = "正式 Top5 已建立並鎖定。" if not force else "已使用 force=1 強制重算正式 Top5。"
     return _scan_response(result, "scan_top5_cron", "official_force" if force else "official", locked=True)
 
 

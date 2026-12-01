@@ -1,5 +1,5 @@
 from typing import Dict, List, Tuple
-from stock import analyze_stock, get_stock_data, top5_candidates
+from stock import format_stock_analysis, quote_label, analyze_stock, get_stock_data, top5_candidates
 from market_scan import today_taipei
 from ai import ai_comment, factor_summary, technical_summary, trade_plan, SCORE_VERSION
 from supabase_db import get_latest_ai_recommend_history, get_ai_performance_history, get_market_top5, get_market_top5_meta
@@ -17,46 +17,72 @@ def _fmt_pct(value: float) -> str:
     return f"{value:.2f}%"
 
 
+def _watchlist_rows(symbols):
+    return [(symbol, get_stock_data(symbol, include_failure=True))
+            for symbol in symbols]
+
+
+def _valid(data):
+    return bool(data and data.get("valid", True))
+
+
 def build_watchlist_report(symbols: List[str]) -> str:
-    if not symbols:
+    return _format_watchlist(_watchlist_rows(symbols))
+
+
+def _format_watchlist(rows):
+    if not rows:
         return "📋 目前自選清單是空的。\n請先點「➕ 加股票」加入股票代號。"
 
     lines = ["📋 自選清單", "────────────"]
     ok = 0
-    for idx, s in enumerate(symbols, 1):
-        data = get_stock_data(s)
-        if data:
+    for idx, (symbol, data) in enumerate(rows, 1):
+        if _valid(data):
             ok += 1
-            arrow = _arrow(data)
-            lines.append(
-                f"{idx}. {data['title']}\n"
-                f"   {data['price']:.2f}｜{arrow}{data['change_pct']:.2f}%｜{data['stars']}"
-            )
+            lines.append(f"{idx}. {data['title']}\n"
+                         f"   {data['price']:.2f}｜{_arrow(data)}{data['change_pct']:.2f}%｜{data['stars']}\n"
+                         f"   {quote_label(data)}")
         else:
-            lines.append(f"{idx}. {s}｜查無資料")
-
-    lines.append("────────────")
-    lines.append(f"共 {len(symbols)} 檔，成功取得 {ok} 檔資料")
+            lines.append(f"{idx}. {symbol}｜{quote_label(data)}")
+    lines.extend(["────────────", f"共 {len(rows)} 檔，成功取得 {ok} 檔資料"])
     return "\n".join(lines)
 
 
+def build_watchlist_flex(symbols: List[str]) -> Tuple[str, Dict, str]:
+    rows = _watchlist_rows(symbols)
+    fallback = _format_watchlist(rows)
+    contents = [_text("📋 自選清單", "xl", "bold")]
+    contents.extend(
+        _text(f"{data['title']}｜{data['price']:.2f}｜{_arrow(data)}{data['change_pct']:.2f}%｜{data['stars']}\n"
+              f"{quote_label(data)}" if _valid(data) else f"{symbol}\n{quote_label(data)}")
+        for symbol, data in rows
+    )
+    if not rows:
+        contents = [_text(fallback)]
+    flex = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": contents}}
+    return "自選清單", flex, fallback
+
+
 def build_morning_report(symbols: List[str]) -> str:
-    if not symbols:
+    return _format_morning_report(_watchlist_rows(symbols))
+
+
+def _format_morning_report(rows):
+    if not rows:
         return "☀️ 今日早報\n目前尚未加入自選股。\n請先點「➕ 加股票」。"
 
     lines = ["☀️ 股票 AI 今日早報", "────────────"]
-    valid_count = 0
-
-    for s in symbols:
-        data = get_stock_data(s)
-        if not data:
-            lines.append(f"\n{s}\n查無資料，請確認股票代號。")
+    if not any(_valid(data) for _, data in rows):
+        lines.append("目前自選股都查不到資料。")
+    for symbol, data in rows:
+        if not _valid(data):
+            lines.append(f"\n{symbol}\n{quote_label(data)}")
             continue
 
-        valid_count += 1
         arrow = _arrow(data)
         lines.append(
             f"\n{data['title']}\n"
+            f"{quote_label(data)}\n"
             f"AI 3.0：{data['score']} 分 {data['stars']}｜{(data.get('trade_plan') or trade_plan(data))['decision']}\n"
             f"價格：{data['price']:.2f}\n"
             f"漲跌：{arrow} {data['change']:.2f} ({data['change_pct']:.2f}%)\n"
@@ -65,11 +91,7 @@ def build_morning_report(symbols: List[str]) -> str:
             f"評語：{ai_comment(data)}"
         )
 
-    if valid_count == 0:
-        return "☀️ 今日早報\n目前自選股都查不到資料，請確認股票代號。"
-
-    lines.append("\n────────────")
-    lines.append(DISCLAIMER)
+    lines.extend(["\n────────────", DISCLAIMER])
     return "\n".join(lines)
 
 
@@ -213,6 +235,7 @@ def _stock_box(data: Dict, rank: int = 0) -> Dict:
         "cornerRadius": "10px",
         "contents": [
             _text(title, "md", "bold"),
+            *([_text(quote_label(data), "xs", color="#666666")] if data.get("trade_date") else []),
             _text(f"Final {int(data.get('final_score', data['score']) or 0)}分 {data['stars']}｜{plan['decision']}", "sm", "bold"),
             _text(
                 f"AI {int(data.get('base_score', data.get('learned_score', data['score'])) or 0)}｜學習 {float(data.get('learning_adjustment', 0) or 0):+g}｜進場 +{int(data.get('entry_quality_bonus', 0) or 0)}｜風險 -{int(data.get('risk_penalty', 0) or 0)}",
@@ -239,13 +262,11 @@ def morning_risk_summary() -> str:
 
 def build_morning_flex(symbols: List[str], risk_summary: str = None) -> Tuple[str, Dict, str]:
     summary = morning_risk_summary() if risk_summary is None else risk_summary
-    title, _, body = build_morning_report(symbols).partition("\n")
+    quotes = _watchlist_rows(symbols)
+    title, _, body = _format_morning_report(quotes).partition("\n")
     fallback = f"{title}\n{summary}\n\n{body}"
-    rows = []
-    for s in symbols[:10]:
-        data = get_stock_data(s)
-        if data:
-            rows.append(_stock_box(data))
+    rows = [_stock_box(data) if _valid(data) else _text(f"{symbol}｜{quote_label(data)}")
+            for symbol, data in quotes[:10]]
 
     if not rows:
         return "股票 AI 今日早報", {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": [_text(fallback)]}}, fallback
@@ -278,9 +299,9 @@ def build_top5_flex(symbols: List[str] = None) -> Tuple[str, Dict, str]:
 
 
 def build_single_flex(symbol: str) -> Tuple[str, Dict, str]:
-    fallback = build_single_analysis(symbol)
-    data = get_stock_data(symbol)
-    if not data:
+    data = get_stock_data(symbol, include_failure=True)
+    fallback = format_stock_analysis(symbol, data)
+    if not _valid(data):
         return "個股分析", {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": [_text(fallback)]}}, fallback
 
     arrow = _arrow(data)
@@ -288,6 +309,7 @@ def build_single_flex(symbol: str) -> Tuple[str, Dict, str]:
     plan = data.get("trade_plan") or trade_plan(data)
     contents = [
         _text(f"📈 {data['title']}", "xl", "bold"),
+        _text(quote_label(data), "xs", color="#666666"),
         _text(f"{data['price']:.2f}｜{arrow}{data['change']:.2f} ({data['change_pct']:.2f}%)", "md", "bold"),
         _text(f"AI 3.0：{data['score']}分 {data['stars']}｜{plan['decision']}", "sm", "bold"),
         _text("Decision + Learning Engine v21.0｜Dedup・Guard・Regime Shadow", "xs", color="#666666"),

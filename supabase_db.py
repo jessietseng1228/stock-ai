@@ -161,6 +161,7 @@ def _encode_v20_plan(data: dict) -> str:
         return str(data.get("trend") or "")
     payload = {
         "v": "21.1",
+        "quote": {key: data[key] for key in ("trade_date", "expected_trade_date", "source", "session", "valid") if key in data},
         "decision": plan.get("decision") or data.get("decision") or "",
         "confidence": int(plan.get("confidence", data.get("confidence", 0)) or 0),
         "pattern": plan.get("pattern") or data.get("pattern") or "",
@@ -208,17 +209,9 @@ def _decode_v20_plan(value) -> dict:
 
 EMPTY_TOP5_SYMBOL = "__EMPTY__"
 
-def save_market_top5(scan_date: str, rows: list) -> int:
-    """儲存每日市場掃描結果。需要先建立 market_top5_results table。"""
-    if not scan_date:
-        return 0
 
-    # 同一天重算時先清掉，避免舊排名殘留。
-    try:
-        supabase.table("market_top5_results").delete().eq("scan_date", scan_date).execute()
-    except Exception:
-        return 0
-
+def save_market_top5(scan_date: str, rows: list, *, force: bool = False) -> Optional[int]:
+    """Replace one date atomically. None means another scan already published it."""
     payload = []
     for rank, data in enumerate(rows or [], 1):
         symbol = normalize_stock_id(str(data.get("symbol", "")))
@@ -242,29 +235,12 @@ def save_market_top5(scan_date: str, rows: list) -> int:
             "reasons": data.get("reasons") or [],
         })
 
-    if payload:
-        supabase.table("market_top5_results").insert(payload).execute()
-    else:
-        # v20.7.1：即使今日零入選，也留下掃描完成標記。
-        # 這能區分「尚未掃描」與「已掃描但沒有合格標的」。
-        supabase.table("market_top5_results").insert({
-            "scan_date": scan_date,
-            "rank": 0,
-            "symbol": EMPTY_TOP5_SYMBOL,
-            "name": "NO_ELIGIBLE_RESULT",
-            "score": 0,
-            "stars": "",
-            "trend": "V20PLAN:{}",
-            "price": 0,
-            "change_pct": 0,
-            "five_pct": 0,
-            "support": 0,
-            "resistance": 0,
-            "stop_loss": 0,
-            "turnover": 0,
-            "reasons": [],
-        }).execute()
-    return len(payload)
+    result = supabase.rpc("replace_market_top5_snapshot", {
+        "p_scan_date": scan_date,
+        "p_rows": payload,
+        "p_force": force,
+    }).execute().data
+    return int(result["saved_count"]) if result["applied"] else None
 
 
 def get_market_top5(scan_date: str, limit: int = 5) -> list:
@@ -290,6 +266,7 @@ def get_market_top5(scan_date: str, limit: int = 5) -> list:
         title = f"{symbol} {r.get('name')}" if r.get("name") else symbol
         plan = _decode_v20_plan(r.get("trend"))
         rows.append({
+            **(plan.get("quote") or {}),
             "symbol": symbol,
             "name": r.get("name") or "",
             "title": title,

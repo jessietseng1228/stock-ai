@@ -15,8 +15,11 @@ def taipei(day=16, hour=8, month=11):
     return datetime(2026, month, day, hour, tzinfo=risk.TAIPEI)
 
 
-def tx_response(change="-0.20%", attribution="2026/11/16", start="2026/11/13", label="盤後"):
-    cells = ["TX", "202611", "100", "101", "97", "99", "-1", change, "5",
+def tx_response(change="-0.20%", attribution="2026/11/16", start="2026/11/13", label="盤後",
+                close=20_000, contract="202611"):
+    ratio = (risk._tx_change_pct(change) or 0) / 100
+    points = round(close - close / (1 + ratio))
+    cells = ["TX", contract, str(close), str(close + 1), str(close - 1), str(close), str(points), change, "5",
              "-", "98", "99", "101", "90"]
     # 15 columns, including the open-interest placeholder after settlement.
     cells.insert(10, "-")
@@ -33,6 +36,8 @@ class OvernightRiskTests(unittest.TestCase):
     def collect(self, now=None, tx=None, us=None):
         def fetch(url, **kwargs):
             self.assertEqual(kwargs["timeout"], 4)
+            if url not in (risk.TAIFEX_URL, risk.FRED_URL):
+                raise requests.Timeout
             response = tx if url == risk.TAIFEX_URL else us
             if isinstance(response, Exception):
                 raise response
@@ -156,9 +161,9 @@ class OvernightIntegrationTests(unittest.TestCase):
         ):
             response = self.client.get("/overnight_risk_status")
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.get_json()["version"], "v21.3.1")
+            self.assertEqual(response.get_json()["version"], "v21.4.1")
             self.assertEqual(response.get_json()["mode"], "shadow")
-            self.assertEqual(self.client.get("/health").get_json(), {"status": "ok", "version": "v21.3.1"})
+            self.assertEqual(self.client.get("/health").get_json(), {"status": "ok", "version": "v21.4.1"})
         morning.assert_not_called()
         scan.assert_not_called()
 

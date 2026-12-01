@@ -1,6 +1,11 @@
 import unittest
 import json
+from threading import Event
+from time import monotonic
+from datetime import date
 from types import SimpleNamespace
+
+from market_quotes import quote_result
 from unittest.mock import Mock, patch
 
 import test_top5_freshness
@@ -24,9 +29,19 @@ class Top5DiagnosticsTests(unittest.TestCase):
         self.enterContext(patch("market_scan.get_completed_ai_learning_history", return_value=[]))
         self.enterContext(patch("market_scan.detect_market_regime", return_value={}))
         self.batch = self.enterContext(patch("market_scan._batch_download", return_value=None))
-        self.fallback = self.enterContext(patch("market_scan._fallback_chart_batch", return_value={}))
+        self.expected = date(2026, 11, 13)
+        self.enterContext(patch("market_scan.quote_session", return_value=(self.expected, "market_closed")))
+        self.fallback = self.enterContext(patch("market_scan.recover_quote", side_effect=self.failed_quote))
         self.save = self.enterContext(patch("market_scan.save_market_top5"))
         self.save_history = self.enterContext(patch("market_scan.save_ai_recommend_history"))
+
+    def failed_quote(self, ticker, expected, session, *args):
+        return [quote_result("Yahoo Chart", expected, session, reason="empty")]
+
+    def valid_quote(self, source):
+        return {**quote_result(source, self.expected, "market_closed", reason="empty"),
+                "valid": True, "reason": None, "trade_date": str(self.expected),
+                "rows": [(100, 101, 99, 100, 1_000_000)] * 34}
 
     def exchange_response(self, url, **kwargs):
         response = Mock()
@@ -34,6 +49,7 @@ class Top5DiagnosticsTests(unittest.TestCase):
             rows = [[q["symbol"], "測試", q["turnover"]] for q in self.quotes]
             rows.extend([["0050", "ETF", 200_000_000], ["2400", "測試", 0], rows[0]])
             response.json.return_value = {
+                "date": self.expected.strftime("%Y%m%d"),
                 "tables": [{"fields": ["證券代號", "證券名稱", "成交金額"], "data": rows}]
             }
         else:
@@ -77,9 +93,14 @@ class Top5DiagnosticsTests(unittest.TestCase):
         self.assertEqual(diagnostics["missing_quote_fields"]["close"], 5)
 
     def test_partial_eligible_with_overlapping_reasons(self):
-        self.fallback.return_value = {
-            f"{q['symbol']}.TW": {"closes": [1]} for q in self.quotes[:4]
-        }
+        def recover(ticker, expected, session, *args):
+            if ticker == "2303.TW":
+                return [{**self.failed_quote(ticker, expected, session)[0], "trade_date": str(expected)}]
+            if ticker == "2304.TW":
+                return self.failed_quote(ticker, expected, session)
+            return [self.valid_quote("TWSE")]
+
+        self.fallback.side_effect = recover
         data = [
             {"symbol": "2300", "price": 100, "stop_loss": 90},
             {"symbol": "2301", "price": 100, "stop_loss": 0},
@@ -90,7 +111,7 @@ class Top5DiagnosticsTests(unittest.TestCase):
         allowed = {"decision": "🟢 可分批布局", "rr": 1, "entry_low": 100, "entry_high": 100}
         excluded = {"decision": "等待", "rr": 0, "entry_low": 0}
         with (
-            patch("market_scan._build_data_from_values", side_effect=data),
+            patch("stock._build_data_from_values", side_effect=data[:3]),
             patch("market_scan.learning_adjustment", return_value={"learned_score": 70}),
             patch("market_scan.trade_plan", side_effect=[allowed, excluded]),
             patch("market_scan.decision_narrative", return_value=""),
@@ -100,55 +121,127 @@ class Top5DiagnosticsTests(unittest.TestCase):
         self.assertEqual([row["symbol"] for row in result["top5"]], ["2300"])
         self.assertEqual(result["excluded_count"], 1)
         self.assertEqual(result["eligible_count"], 1)
-        self.assertEqual(diagnostics["quotes"]["fallback_success"], 4)
-        self.assertEqual(diagnostics["quotes"]["fallback_failure"], 1)
+        self.assertEqual(diagnostics["quotes"]["fallback_success"], 3)
+        self.assertEqual(diagnostics["quotes"]["fallback_failure"], 2)
         primary = {"decision": 1, "price": 1, "technical_data_insufficient": 1, "no_quotes": 1}
         self.assertEqual(diagnostics["primary_exclusions"], primary)
         self.assertEqual(diagnostics["all_exclusions"], {
             **primary, "rr": 1, "entry": 1, "stop_loss": 1,
             "daily_change": 1, "five_day_change": 1, "volume": 1,
         })
-        self.assertEqual(diagnostics["missing_quote_fields"]["volume"], 5)
+        self.assertEqual(diagnostics["missing_quote_fields"]["volume"], 1)
 
-    def test_nonempty_batch_only_retries_missing_closes(self):
-        self.batch.return_value = SimpleNamespace(empty=False, shape=(1, 1))
-        self.fallback.return_value = {"2301.TW": {"closes": [110]}}
-        with patch("market_scan._extract_series", side_effect=lambda _, ticker, field:
-                   [100] if ticker == "2300.TW" and field == "Close" else []):
-            result, diagnostics = self.preview()
-        self.assertEqual(
-            [row["symbol"] for row in self.fallback.call_args.args[0]],
-            ["2301", "2302", "2303", "2304"],
-        )
-        self.assertFalse(result["batch_empty"])
-        self.assertEqual(result["eligible_count"], 0)
-        self.assertEqual(diagnostics["quotes"]["batch_success"], 1)
-        self.assertEqual(diagnostics["quotes"]["batch_failure"], 4)
-        self.assertEqual(diagnostics["quotes"]["fallback_success"], 1)
-        self.assertEqual(diagnostics["quotes"]["fallback_failure"], 3)
-        self.assertEqual(diagnostics["primary_exclusions"]["no_quotes"], 3)
-        self.assertEqual(sum(diagnostics["decision_types"].values()), 2)
+    def test_partial_batch_recovers_in_preview_and_official(self):
+        self.batch.return_value = SimpleNamespace(empty=False, shape=(34, 5))
+        self.fallback.side_effect = lambda ticker, expected, session, *args: (
+            [self.valid_quote("TWSE")] if ticker == "2301.TW" else self.failed_quote(ticker, expected, session))
+        with patch("market_scan.frame_quote", side_effect=lambda _, ticker, expected, session:
+                   self.valid_quote("yfinance") if ticker == "2300.TW"
+                   else quote_result("yfinance", expected, session, reason="invalid_ohlcv")):
+            for route in ("/scan_top5", "/scan_top5_cron?force=1"):
+                with self.subTest(route=route), patch("app.market_top5_status", return_value={"has_result": True}):
+                    self.fallback.reset_mock()
+                    result = self.client.get(route).get_json()
+                    self.assertEqual({call.args[0] for call in self.fallback.call_args_list},
+                                     {"2301.TW", "2302.TW", "2303.TW", "2304.TW"})
+                    self.assertEqual(result["status"], "insufficient_data")
+                    self.assertEqual(result["scored_count"], 2)
+                    self.assertEqual(result["diagnostics"]["quotes"], {
+                        "batch_success": 1, "batch_failure": 4, "fallback_success": 1,
+                        "fallback_failure": 3, "fallback_not_attempted": 0,
+                    })
+                    self.assertEqual(result["diagnostics"]["quote_sources"], {"TWSE": 1, "yfinance": 1})
+        self.save.assert_not_called()
+        self.save_history.assert_not_called()
 
-    def test_partial_fallback_is_bounded_and_skipped_in_official_scan(self):
+    def test_fallback_is_bounded_in_both_modes(self):
         from market_scan import scan_market_top5
 
-        self.quotes.extend({"symbol": str(code), "turnover": 200_000_000} for code in range(2305, 2312))
-        self.batch.return_value = SimpleNamespace(empty=False, shape=(1, 1))
-        with patch("market_scan._extract_series", side_effect=lambda _, ticker, field:
-                   [100] if ticker == "2300.TW" and field == "Close" else []):
-            diagnostics = self.client.get("/scan_top5?limit=30").get_json()["diagnostics"]
-            self.assertEqual(len(self.fallback.call_args.args[0]), 8)
-            self.assertEqual(diagnostics["quotes"]["fallback_failure"], 8)
-            self.assertEqual(diagnostics["quotes"]["fallback_not_attempted"], 3)
-            self.fallback.reset_mock()
-            self.save_history.return_value = {}
+        with patch("market_scan.FALLBACK_LIMIT", 2):
+            for save in (False, True):
+                self.fallback.reset_mock()
+                result = scan_market_top5(limit=30, save=save)
+                self.assertEqual(self.fallback.call_count, 2)
+                self.assertEqual(result["diagnostics"]["quotes"]["fallback_not_attempted"], 3)
+                self.assertEqual(result["status"], "insufficient_data")
+        self.save.assert_not_called()
+        self.save_history.assert_not_called()
+
+    def test_complete_zero_result_is_saved(self):
+        from market_scan import scan_market_top5
+
+        quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"}}}
+        self.fallback.side_effect = lambda *args: [self.valid_quote("TWSE")]
+        self.save.return_value = 0
+        self.save_history.return_value = {"saved_count": 0}
+        with (patch("market_scan._scan_universe", return_value=(self.quotes, quotes)),
+              patch("market_scan._top5_entry_filter", return_value=(False, "test"))):
             result = scan_market_top5(limit=30, save=True)
-        self.fallback.assert_not_called()
-        self.assertEqual(result["diagnostics"]["quotes"]["fallback_not_attempted"], 11)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["eligible_count"], 0)
+        self.save.assert_called_once_with(self.date, [], force=False)
+        self.save_history.assert_called_once_with(self.date, [], limit=5)
+
+    def test_snapshot_write_failure_never_writes_history(self):
+        from market_scan import scan_market_top5
+
+        quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"}}}
+        self.fallback.side_effect = lambda *args: [self.valid_quote("TWSE")]
+        self.save.side_effect = RuntimeError("private database error")
+        with patch("market_scan._scan_universe", return_value=(self.quotes, quotes)):
+            result = scan_market_top5(limit=30, save=True, force=True)
+        self.assertEqual(result["status"], "snapshot_write_error")
+        self.assertEqual(result["diagnostics"]["snapshot_write_error"], "RuntimeError")
+        self.assertFalse(result["diagnostics"]["snapshot_written"])
+        self.assertEqual(result["top5"], [])
+        self.assertTrue(self.save.call_args.kwargs["force"])
+        self.save_history.assert_not_called()
+
+    def test_quote_deadline_does_not_wait_for_running_worker(self):
+        from market_scan import _load_scan_quotes
+
+        started, release, stopped = Event(), Event(), Event()
+
+        def blocked(*args):
+            started.set()
+            try:
+                release.wait(2)
+                return self.failed_quote(*args)
+            finally:
+                stopped.set()
+
+        self.fallback.side_effect = blocked
+        begin = monotonic()
+        try:
+            _, attempts, counts, _ = _load_scan_quotes(
+                self.quotes[:1], self.expected, "completed", begin + 0.2)
+            self.assertTrue(started.is_set())
+            self.assertLess(monotonic() - begin, 1)
+            self.assertEqual(counts["fallback_failure"], 1)
+            self.assertEqual(attempts["2300.TW"][-1]["reason"], "deadline_exceeded")
+        finally:
+            release.set()
+            stopped.wait(1)
+
+    def test_tpex_universe_keeps_only_expected_day(self):
+        from market_scan import fetch_tpex_quotes
+
+        response = Mock()
+        response.json.return_value = [
+            {"Date": "1151116", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊"},
+            {"Date": "1151112", "SecuritiesCompanyCode": "6488", "CompanyName": "環球晶"},
+            {"Date": "1151113", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊"},
+        ]
+        status, dates = {}, {}
+        with patch("market_scan.requests.get", return_value=response):
+            result = fetch_tpex_quotes(source_status=status, expected=self.expected, source_dates=dates)
+        self.assertEqual([row["symbol"] for row in result], ["5274"])
+        self.assertEqual(status, {"tpex": "ok"})
+        self.assertEqual(dates, {"tpex": "2026-11-13"})
 
     def test_source_failure_is_distinct_from_empty(self):
         empty_twse = Mock()
-        empty_twse.json.return_value = {"stat": "OK", "tables": []}
+        empty_twse.json.return_value = {"stat": "OK", "date": "20261113", "tables": []}
         with patch("market_scan.requests.get", side_effect=[empty_twse, TimeoutError("private details")]):
             diagnostics = self.client.get("/scan_top5?limit=30").get_json()["diagnostics"]
         self.assertEqual(diagnostics["universe"]["raw_count"], 0)
