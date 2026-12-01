@@ -2,8 +2,10 @@ import re
 import time
 import statistics
 from typing import Dict, List, Optional, Tuple
-import requests
 import yfinance as yf
+
+from market_quotes import (failure_reason, frame_quote, quote_metadata,
+                           quote_result, quote_session, recover_quote)
 
 from ai import ai_comment, score_stock, score_to_stars, trend_label, reason_lines, score_factors, factor_summary, technical_score, technical_summary, trade_plan, decision_narrative, SCORE_VERSION, TECH_VERSION
 
@@ -123,15 +125,16 @@ def normalize_symbol(symbol: str) -> str:
     s = resolve_symbol(symbol).strip().upper().replace(" ", "")
     if not s:
         return ""
-    s = s.replace(".TW", "").replace(".TWO", "")
-    if re.fullmatch(r"\d{4,6}", s):
+    if re.fullmatch(r"\d{4,6}[A-Z]?\.TW(?:O)?", s):
+        return s
+    if re.fullmatch(r"\d{4,6}[A-Z]?", s):
         return f"{s}.TW"
     return s
 
 
 def display_symbol(symbol: str) -> str:
     s = normalize_symbol(symbol)
-    return s.replace(".TW", "").replace(".TWO", "")
+    return re.sub(r"\.TW(?:O)?$", "", s)
 
 
 def stock_name(symbol: str) -> str:
@@ -228,10 +231,7 @@ def _ma_slope_pct(values: List[float], days: int, lookback: int = 5) -> float:
 
 
 def _build_data_from_values(yf_symbol: str, closes: List[float], volumes: Optional[List[int]] = None, highs: Optional[List[float]] = None, lows: Optional[List[float]] = None) -> Optional[Dict]:
-    closes = [float(x) for x in closes if x is not None]
-    highs = [float(x) for x in (highs or []) if x is not None]
-    lows = [float(x) for x in (lows or []) if x is not None]
-    if not closes:
+    if not closes or not len(closes) == len(volumes or []) == len(highs or []) == len(lows or []):
         return None
 
     price = float(closes[-1])
@@ -324,73 +324,91 @@ def _build_data_from_values(yf_symbol: str, closes: List[float], volumes: Option
     return data
 
 
-def _get_stock_data_by_yfinance(yf_symbol: str) -> Optional[Dict]:
-    ticker = yf.Ticker(yf_symbol)
-    hist = ticker.history(period="2mo", interval="1d", auto_adjust=False)
-    if hist is None or hist.empty:
+def build_valid_stock_data(ticker, result):
+    if not result["valid"]:
         return None
-    close = hist["Close"].dropna()
-    if close.empty:
-        return None
-    volumes = hist["Volume"].tolist() if "Volume" in hist else []
-    highs = hist["High"].tolist() if "High" in hist else []
-    lows = hist["Low"].tolist() if "Low" in hist else []
-    return _build_data_from_values(yf_symbol, close.tolist(), volumes, highs, lows)
+    _, highs, lows, closes, volumes = map(list, zip(*result["rows"]))
+    return {**_build_data_from_values(ticker, closes, volumes, highs, lows),
+            **quote_metadata(result)}
 
 
-def _get_stock_data_by_yahoo_chart(yf_symbol: str) -> Optional[Dict]:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_symbol}"
-    params = {"range": "2mo", "interval": "1d"}
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"}
-    resp = requests.get(url, params=params, headers=headers, timeout=12)
-    if resp.status_code != 200:
-        return None
-    payload = resp.json()
-    result = payload.get("chart", {}).get("result") or []
-    if not result:
-        return None
-    quote = (result[0].get("indicators", {}).get("quote") or [{}])[0]
-    closes = quote.get("close") or []
-    volumes = quote.get("volume") or []
-    highs = quote.get("high") or []
-    lows = quote.get("low") or []
-    return _build_data_from_values(yf_symbol, closes, volumes, highs, lows)
+def get_stock_data(symbol: str, force_refresh: bool = False, *, include_failure=False) -> Optional[Dict]:
+    ticker = normalize_symbol(symbol)
+    expected, session = quote_session()
+    expected_iso = expected.isoformat() if expected else None
+    for candidate in (ticker, re.sub(r"\.TW$", ".TWO", ticker)):
+        cached = _CACHE.get(candidate)
+        if (not force_refresh and cached and cached[1].get("valid")
+                and time.monotonic() - cached[0] <= CACHE_SECONDS
+                and cached[1]["trade_date"] == expected_iso):
+            return {**cached[1], "session": session}
 
-
-def get_stock_data(symbol: str, force_refresh: bool = False) -> Optional[Dict]:
-    yf_symbol = normalize_symbol(symbol)
-    if not yf_symbol:
-        return None
-
-    now = time.time()
-    if not force_refresh:
-        cached = _CACHE.get(yf_symbol)
-        if cached and now - cached[0] <= CACHE_SECONDS:
-            return cached[1]
-
-    data = None
-    for getter in (_get_stock_data_by_yfinance, _get_stock_data_by_yahoo_chart):
-        try:
-            data = getter(yf_symbol)
-            if data:
+    attempts = []
+    deadline = time.monotonic() + 12
+    tickers = [ticker]
+    if ticker.endswith(".TW"):
+        tickers.append(re.sub(r"\.TW$", ".TWO", ticker))
+    if expected and re.fullmatch(r"\d{4,6}[A-Z]?\.TW(?:O)?", ticker):
+        for candidate in tickers:
+            if time.monotonic() >= deadline:
                 break
-        except Exception:
-            continue
+            try:
+                history = yf.Ticker(candidate).history(period="3mo", interval="1d",
+                    auto_adjust=False, timeout=3, raise_errors=True)
+                primary = frame_quote(history, candidate, expected, session)
+            except Exception as exc:
+                primary = quote_result("yfinance", expected, session, reason=failure_reason(exc))
+            tried = [primary] if primary["valid"] else [
+                primary, *recover_quote(candidate, expected, session, deadline)]
+            attempts.extend(map(quote_metadata, tried))
+            data = build_valid_stock_data(candidate, tried[-1])
+            if data:
+                data["quote_attempts"] = attempts
+                _CACHE[candidate] = (time.monotonic(), data)
+                return data
+    if not include_failure:
+        return None
+    latest = max(attempts, key=lambda item: item["trade_date"] or "", default=None)
+    return {**(latest or quote_result(None, expected, session, reason="quote_unavailable")),
+            "quote_attempts": attempts}
 
-    _CACHE[yf_symbol] = (now, data)
-    return data
+
+def quote_label(data):
+    data = data or {}
+    session_label = {"market_closed": "休市", "session_not_complete": "盤中，使用前一收盤",
+                     "pre_open": "開盤前", "calendar_unavailable": "交易日曆未涵蓋"}
+    status = session_label.get(data.get("session"))
+    reason = data.get("reason")
+    if reason or not data:
+        if data.get("session") == "session_not_complete":
+            status = "盤中未收盤"
+        failure = "資料延遲" if reason == "source_delayed" else "資料不足／取數失敗"
+        status = f"{status}｜{failure}" if status else failure
+    actual = data.get("trade_date") or "未知"
+    source = data.get("source") or "未知來源"
+    expected = data.get("expected_trade_date")
+    fields = [f"行情 {actual}", source]
+    if expected and actual != expected:
+        fields.append(f"預期 {expected}")
+    if status:
+        fields.append(status)
+    return "｜".join(fields)
 
 
 def analyze_stock(symbol: str) -> str:
-    data = get_stock_data(symbol)
-    if not data:
-        return f"查不到 {symbol} 的股價資料，請確認股票代號是否正確，或稍後再試。"
+    return format_stock_analysis(symbol, get_stock_data(symbol, include_failure=True))
+
+
+def format_stock_analysis(symbol, data):
+    if not data or not data.get("valid", True):
+        return f"查不到 {symbol} 的有效股價資料。\n{quote_label(data)}"
 
     arrow = "▲" if data["change"] >= 0 else "▼"
     reasons = "\n".join([f"✔ {r}" for r in data.get("reasons", [])])
     return (
         f"📈 個股分析：{data['title']}\n"
         f"────────────\n"
+        f"{quote_label(data)}\n"
         f"價格：{data['price']:.2f}\n"
         f"漲跌：{arrow} {data['change']:.2f} ({data['change_pct']:.2f}%)\n"
         f"五日：{data['five_pct']:.2f}%\n"
