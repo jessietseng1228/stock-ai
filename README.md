@@ -9,11 +9,23 @@
 - /scan_top5 提供唯讀預覽。/scan_top5_cron 的正式掃描以既有候選池執行同一套補抓流程。回應的 status 為 insufficient_data 時，既有 Top5 與 AI 歷史快照留存。完整掃描零入選時仍寫入既有完成標記。
 - /overnight_risk_status 提供 TAIFEX TX、FRED 與美股備援的交易日、數值、來源和錯誤資訊。
 
-## 正式掃描資料庫
+## 隔離環境建置
 
-審查後先在隔離資料庫套用 [Top5 快照 SQL](sql/261201_v21_4_1_top5_snapshot.sql)。正式掃描使用該函式在同一交易中替換快照，資料庫中既有表和歷史資料沿用。
+**初始化 SQL 僅供全新、空白的隔離 Supabase 測試專案使用。請勿在正式 Supabase 執行。**
 
-快照 RPC 僅授權 Supabase 的服務端 service_role。確認 Render 後端的 SUPABASE_KEY 對應該角色，並在隔離專案以後端憑證驗證 RPC 成功、以 anon 和 authenticated 驗證權限拒絕。強制重算需設定後端環境變數 TOP5_FORCE_SECRET，並透過 HTTPS 的 X-Top5-Force-Token Header 傳入相同值。未設定或比對失敗會回 403，並在查庫或掃描前結束。一般 Cron 呼叫沿用原網址與排程。請將憑證留在後端與 Header，避免放入 URL 或日誌。
+1. **Supabase**：在測試專案的 SQL Editor 一次執行 [隔離環境初始化 SQL](sql/v21_4_1_staging_bootstrap.sql)。檔案依序建立自選與操作狀態、Top5 快照、AI 推薦歷史與 Day1／Day5 績效欄位，再套用學習欄位與快照 RPC 權限。此檔已包含編號 SQL，無須另外執行。快照 RPC 僅授權 `service_role`。
+2. **Render**：建立獨立的 Python Web Service，指向 [PR #9](https://github.com/jessietseng1228/stock-ai/pull/9) 的 `codex/v21.4.1-market-reliability` 分支，手動部署待驗證的 PR commit。將 Auto-Deploy 設為 Off，無需建立 Cron Job。Build Command 用 `pip install -r requirements.txt`，Start Command 用 `gunicorn app:app`。設定以下環境變數。
+
+   | 變數 | 設定 |
+   | --- | --- |
+   | `PYTHON_VERSION` | `3.11.9` |
+   | `SUPABASE_URL` | 隔離 Supabase 測試專案 URL |
+   | `SUPABASE_KEY` | 同一測試專案的 legacy `service_role` 金鑰 |
+   | `TOP5_FORCE_SECRET` | 隔離環境專用的強制重算祕密 |
+   | `LINE_CHANNEL_ACCESS_TOKEN` | 隔離 LINE 測試 Channel 的 Access Token |
+
+3. **LINE**：使用獨立 Messaging API 測試 Channel，將 Webhook 設為隔離 Render 服務的 HTTPS `/webhook`，按 Verify 後啟用。以測試帳號驗證自選、早報與個股分析。
+4. **驗證**：先確認 `/health` 回報 `v21.4.1`，再以測試專案的 `service_role` 驗證快照 RPC 可執行，並確認 `anon` 與 `authenticated` 均被拒絕。在隔離服務手動呼叫 `/scan_top5_cron` 驗證一般模式。強制重算只透過 HTTPS 的 `X-Top5-Force-Token` Header 傳入授權值，未授權應回 `403`。憑證留在後端設定與授權 Header，避免放入 URL、日誌或儲存庫。其餘案例見 [SDS 變更補充](docs/SDS-v21.4.1.md)。
 
 ## 測試
 
