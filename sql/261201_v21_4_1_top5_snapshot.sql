@@ -43,6 +43,6 @@ begin
 end;
 $$;
 
-revoke execute on function public.replace_market_top5_snapshot(date, jsonb, boolean) from public;
+revoke execute on function public.replace_market_top5_snapshot(date, jsonb, boolean) from public, anon, authenticated;
 grant execute on function public.replace_market_top5_snapshot(date, jsonb, boolean)
-  to anon, authenticated, service_role;
+  to service_role;

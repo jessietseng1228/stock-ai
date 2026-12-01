@@ -141,7 +141,8 @@ class Top5DiagnosticsTests(unittest.TestCase):
             for route in ("/scan_top5", "/scan_top5_cron?force=1"):
                 with self.subTest(route=route), patch("app.market_top5_status", return_value={"has_result": True}):
                     self.fallback.reset_mock()
-                    result = self.client.get(route).get_json()
+                    with patch.dict("os.environ", {"TOP5_FORCE_SECRET": "fixture-token"}):
+                        result = self.client.get(route, headers={"X-Top5-Force-Token": "fixture-token"}).get_json()
                     self.assertEqual({call.args[0] for call in self.fallback.call_args_list},
                                      {"2301.TW", "2302.TW", "2303.TW", "2304.TW"})
                     self.assertEqual(result["status"], "insufficient_data")
@@ -153,6 +154,38 @@ class Top5DiagnosticsTests(unittest.TestCase):
                     self.assertEqual(result["diagnostics"]["quote_sources"], {"TWSE": 1, "yfinance": 1})
         self.save.assert_not_called()
         self.save_history.assert_not_called()
+
+    def test_unauthorized_force_stops_before_lookup_or_scan(self):
+        variants = (("", "", "1"), ("fixture-token", "", "1"),
+                    ("fixture-token", "wrong-token", "yes"),
+                    ("", "fixture-token", "true"), ("  ", "  ", "1"))
+        with patch("app.market_top5_status") as lookup, patch("app.scan_market_top5") as scan:
+            for configured, supplied, force in variants:
+                with (self.subTest(force=force, configured=bool(configured)),
+                      patch.dict("os.environ", {"TOP5_FORCE_SECRET": configured})):
+                    for request in (self.client.get, self.client.post):
+                        response = request(f"/scan_top5_cron?force={force}&token=fixture-token",
+                                           headers={"X-Top5-Force-Token": supplied})
+                        self.assertEqual(response.status_code, 403)
+                        self.assertEqual(response.get_json(), {"status": "forbidden"})
+            lookup.assert_not_called()
+            scan.assert_not_called()
+
+    def test_authorized_force_and_standard_cron(self):
+        with (patch("app.market_top5_status", return_value={"has_result": False}),
+              patch("app.scan_market_top5", return_value={"status": "ok"}) as scan):
+            with patch.dict("os.environ", {"TOP5_FORCE_SECRET": ""}):
+                response = self.client.get("/scan_top5_cron?limit=12")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["mode"], "official")
+                scan.assert_called_once_with(limit=12, save=True, force=False)
+            scan.reset_mock()
+            with patch.dict("os.environ", {"TOP5_FORCE_SECRET": "fixture-token"}):
+                response = self.client.post("/scan_top5_cron?force=true",
+                                            headers={"X-Top5-Force-Token": "fixture-token"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["mode"], "official_force")
+                scan.assert_called_once_with(limit=60, save=True, force=True)
 
     def test_fallback_is_bounded_in_both_modes(self):
         from market_scan import scan_market_top5

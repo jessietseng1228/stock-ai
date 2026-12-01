@@ -13,6 +13,8 @@
 
 審查後先在隔離資料庫套用 [Top5 快照 SQL](sql/261201_v21_4_1_top5_snapshot.sql)。正式掃描使用該函式在同一交易中替換快照，資料庫中既有表和歷史資料沿用。
 
+快照 RPC 僅授權 Supabase 的服務端 service_role。確認 Render 後端的 SUPABASE_KEY 對應該角色，並在隔離專案以後端憑證驗證 RPC 成功、以 anon 和 authenticated 驗證權限拒絕。強制重算需設定後端環境變數 TOP5_FORCE_SECRET，並透過 HTTPS 的 X-Top5-Force-Token Header 傳入相同值。未設定或比對失敗會回 403，並在查庫或掃描前結束。一般 Cron 呼叫沿用原網址與排程。請將憑證留在後端與 Header，避免放入 URL 或日誌。
+
 ## 測試
 
 以 Python 3.11.9 安裝 requirements.txt，執行 python -m unittest discover -v。自動測試隔離 LINE 與 Supabase。行情來源的實際取數驗證會另外記錄。

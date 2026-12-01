@@ -1,3 +1,6 @@
+import os
+from hmac import compare_digest
+
 from flask import Flask, request, jsonify
 
 from line import reply_text, push_text, reply_flex, push_flex, get_event_text, get_user_id
@@ -273,6 +276,13 @@ def scan_top5_cron():
     """v20.7.2：正式每日快照；同一天第一次成功後鎖定。"""
     limit = request.args.get("limit", default=None, type=int)
     force = str(request.args.get("force", "0")).strip().lower() in {"1", "true", "yes"}
+    if force:
+        expected_secret = os.getenv("TOP5_FORCE_SECRET", "")
+        supplied_secret = request.headers.get("X-Top5-Force-Token", "")
+        if (not expected_secret.strip() or not supplied_secret
+                or not compare_digest(expected_secret.encode("utf-8"), supplied_secret.encode("utf-8"))):
+            return jsonify({"status": "forbidden"}), 403
+
     status = market_top5_status()
 
     if status.get("has_result") and not force:

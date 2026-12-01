@@ -53,9 +53,11 @@ main 在 fbecc7b（v21.3.1）沒有 SDS 檔案。本文件記錄 [Issue #8](http
 
 ## 自動驗收
 
-Python 3.11.9 執行 unittest discover 共 53 項通過。涵蓋批次全空與部分缺漏、正式及預覽補抓、來源全失敗、整列 OHLCV、過期快取、LINE 文字／Flex、隔夜風險、Top5 鎖定、AI 歷史與 Day1／Day5。以 PGlite 執行 PostgreSQL SQL，驗證首次建立、同日鎖定、插入失敗回滾、完整零入選標記、強制重算及不同日期隔離。
+Python 3.11.9 執行 unittest discover 共 55 項通過。涵蓋批次全空與部分缺漏、正式及預覽補抓、來源全失敗、整列 OHLCV、過期快取、LINE 文字／Flex、隔夜風險、Top5 鎖定、AI 歷史與 Day1／Day5。以 PGlite 執行 PostgreSQL SQL，驗證首次建立、同日鎖定、插入失敗回滾、完整零入選標記、強制重算及不同日期隔離。權限測試先重建舊版授權再重套 SQL，即使測試角色具有快照表的寫入權限，anon、authenticated 與未授權角色仍收到 42501。service_role 通過首次寫入、日鎖、強制重算與失敗回滾。HTTP 測試驗證 GET／POST 未授權皆為 403，且在資料庫查詢及掃描前返回。
 
 ## Render 審查後驗證
+
+快照 RPC 僅授權 Supabase 的服務端 service_role。確認 Render 後端的 SUPABASE_KEY 對應該角色，並在隔離專案以後端憑證驗證 RPC 成功、以 anon 和 authenticated 驗證權限拒絕。強制重算需設定後端環境變數 TOP5_FORCE_SECRET，並透過 HTTPS 的 X-Top5-Force-Token Header 傳入相同值。未設定或比對失敗會回 403，並在查庫或掃描前結束。一般 Cron 呼叫沿用原網址與排程。請將憑證留在後端與 Header，避免放入 URL 或日誌。
 
 1. 使用 PR 分支與隔離的 Supabase、LINE 帳號或測試憑證啟動預覽服務。先套用 [Top5 快照 SQL](../sql/261201_v21_4_1_top5_snapshot.sql)，以既有服務 API 角色驗證 RPC 權限，再請求 /health 確認 v21.4.1。使用實際 Render 服務記錄端到端耗時，包含啟動、資料庫和 HTTP 回應。
 2. 在台北盤前、盤中與收盤後各執行 /scan_top5?limit=5，再跑 /scan_top5?limit=60。比對 expected_trade_date、universe.source_trade_dates、quote_attempts、quote_sources 及 batch／fallback 統計。一併在週末或已公告休市日驗證。
