@@ -2,7 +2,7 @@ from typing import Dict, List, Tuple
 from stock import format_stock_analysis, quote_label, analyze_stock, get_stock_data, top5_candidates
 from market_scan import today_taipei
 from ai import ai_comment, factor_summary, technical_summary, trade_plan, SCORE_VERSION
-from supabase_db import get_latest_ai_recommend_history, get_ai_performance_history, get_market_top5, get_market_top5_meta
+from supabase_db import get_latest_ai_recommend_history, get_ai_performance_history, get_market_top5, get_market_top5_meta, get_top5_scan_run
 from performance_analytics import build_performance_analytics
 from overnight_risk import format_overnight_summary, get_overnight_risk
 
@@ -112,7 +112,22 @@ def _today_top5() -> Tuple[str, List[Dict], str]:
     elif status.get("has_result"):
         message = f"📭 今日無符合進場條件標的｜掃描日期 {scan_date}"
     else:
-        message = "⏳ 今日 Top5 尚未完成掃描。"
+        try:
+            run = get_top5_scan_run(scan_date)
+        except Exception:
+            message = "⚠️ 暫時無法讀取今日 Top5 掃描紀錄，請稍後再試。"
+        else:
+            messages = {
+                "running": "⏳ 今日 Top5 掃描執行中。",
+                "insufficient_data": "⚠️ 今日 Top5 已執行，行情資料不足。",
+                "write_failed": "⚠️ 今日 Top5 已執行，快照寫入失敗。",
+                "failed": "⚠️ 今日 Top5 掃描執行失敗。",
+                "published": "⚠️ 今日 Top5 已執行，暫時無法讀取快照。",
+                "zero_eligible": "⚠️ 今日 Top5 已執行，暫時無法讀取快照。",
+                "already_locked": "⚠️ 今日 Top5 已鎖定，暫時無法讀取快照。",
+            }
+            message = (messages.get(run["status"], "⚠️ 無法確認今日 Top5 掃描狀態。") if run
+                       else "⏳ 今日 Top5 尚未完成掃描。")
     return scan_date, top5, message
 
 

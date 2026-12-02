@@ -1,4 +1,7 @@
 import os
+import json
+from time import monotonic
+from uuid import UUID, uuid4
 from hmac import compare_digest
 
 from flask import Flask, request, jsonify
@@ -17,6 +20,9 @@ from supabase_db import (
     get_completed_ai_learning_history,
     get_ai_performance_history,
     get_market_top5,
+    start_top5_scan_run,
+    finish_top5_scan_run,
+    get_top5_scan_run,
 )
 from report import (
     build_morning_report,
@@ -30,7 +36,7 @@ from report import (
     build_ai_history_flex,
     build_performance_report,
 )
-from market_scan import scan_market_top5, market_top5_status
+from market_scan import scan_market_top5, market_top5_status, today_taipei
 from performance_tracker import update_recommendation_performance
 from learning_engine import build_learning_profile, LEARNING_VERSION
 from performance_analytics import build_performance_analytics, ANALYTICS_VERSION
@@ -39,7 +45,7 @@ from overnight_risk import get_overnight_risk
 
 app = Flask(__name__)
 
-VERSION = "v21.4.1"
+VERSION = "v21.4.2"
 
 STATE_ADD = "WAIT_ADD_STOCK"
 STATE_DELETE = "WAIT_DELETE_STOCK"
@@ -228,6 +234,8 @@ def _scan_response(result: dict, job: str, mode: str, locked: bool = False):
         "job": job,
         "mode": mode,
         "locked": locked,
+        "run_id": result.get("run_id"),
+        "run_status": result.get("run_status"),
         "scan_date": result.get("scan_date"),
         "candidate_count": result.get("candidate_count"),
         "scored_count": result.get("scored_count"),
@@ -283,6 +291,12 @@ def scan_top5_cron():
                 or not compare_digest(expected_secret.encode("utf-8"), supplied_secret.encode("utf-8"))):
             return jsonify({"status": "forbidden"}), 403
 
+    request_key = request.headers.get("Idempotency-Key")
+    try:
+        run_id = str(UUID(request_key)) if request_key is not None else str(uuid4())
+    except ValueError:
+        return jsonify({"status": "invalid_idempotency_key"}), 400
+
     status = market_top5_status()
 
     if status.get("has_result") and not force:
@@ -300,7 +314,53 @@ def scan_top5_cron():
         }
         return _scan_response(result, "scan_top5_cron", "official", locked=True)
 
-    result = scan_market_top5(limit=limit or 60, save=True, force=force)
+    scan_date = status.get("scan_date") or today_taipei()
+    mode = "official_force" if force else "official"
+    try:
+        run = start_top5_scan_run(run_id, scan_date, force)
+        if not isinstance(run, dict):
+            raise ValueError("Invalid run response")
+    except Exception as exc:
+        app.logger.error("top5 run start failed date=%s error=%s", scan_date, type(exc).__name__)
+        return _scan_response({"status": "run_state_unavailable", "scan_date": scan_date},
+                              "scan_top5_cron", mode), 503
+    if not run["started"]:
+        outcome = run["status"]
+        return (_scan_response({"status": outcome, "run_status": outcome, "run_id": run.get("run_id"),
+                                "scan_date": scan_date}, "scan_top5_cron", mode,
+                               locked=bool(status.get("has_result"))),
+                409 if outcome == "idempotency_conflict" else 200)
+
+    started = monotonic()
+    try:
+        result = scan_market_top5(limit=limit or 60, save=True, force=force, scan_date=scan_date)
+    except Exception as exc:
+        result = {"status": "scan_failed", "scan_date": scan_date, "failure_reason": type(exc).__name__}
+    diagnostics = result.get("diagnostics", {})
+    outcome = result.get("status", "ok")
+    run_status = {
+        "insufficient_data": "insufficient_data", "snapshot_write_error": "write_failed",
+        "scan_failed": "failed", "already_locked": "already_locked",
+    }.get(outcome, "published" if result.get("eligible_count") else "zero_eligible")
+    reason = (diagnostics.get("snapshot_write_error") or result.get("failure_reason")
+              or ("incomplete_inputs" if outcome == "insufficient_data" else None)
+              or ("history_write_failed" if result.get("history_error") else None))
+    elapsed = round((monotonic() - started) * 1000)
+    result.update(run_id=run_id, run_status=run_status)
+    sources = {"universe": diagnostics.get("universe", {}), "quotes": diagnostics.get("quote_sources", {}),
+               "scan_input_errors": diagnostics.get("scan_input_errors", {})}
+    try:
+        finish_top5_scan_run(run_id, run_status, reason, elapsed, diagnostics.get("expected_trade_date"), sources)
+    except Exception as exc:
+        app.logger.error("top5 run completion failed run=%s error=%s", run_id, type(exc).__name__)
+        result["status"] = "run_state_write_error"
+        return _scan_response(result, "scan_top5_cron", mode, locked=bool(status.get("has_result"))), 503
+    print("[TOP5_RUN] " + json.dumps({
+        "run_id": run_id, "scan_date": scan_date, "status": run_status,
+        "reason": reason, "elapsed_ms": elapsed, **sources,
+    }, ensure_ascii=False), flush=True)
+    if outcome == "scan_failed":
+        return _scan_response(result, "scan_top5_cron", mode, locked=bool(status.get("has_result"))), 503
     if result.get("status") in {"insufficient_data", "snapshot_write_error"}:
         result["message"] = ("行情資料不足，本次未建立或覆蓋正式 Top5。"
                              if result["status"] == "insufficient_data"
@@ -348,7 +408,14 @@ def performance_page():
 
 @app.route("/top5_status", methods=["GET"])
 def top5_status():
-    return jsonify({"status": "ok", "version": VERSION, **market_top5_status()})
+    overview = market_top5_status()
+    try:
+        execution = get_top5_scan_run(overview["scan_date"])
+    except Exception:
+        overview["run_status_unavailable"] = True
+    else:
+        overview["execution"] = execution
+    return jsonify({"status": "ok", "version": VERSION, **overview})
 
 
 @app.route("/ai_history", methods=["GET"])

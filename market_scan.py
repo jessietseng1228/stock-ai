@@ -20,7 +20,8 @@ from market_quotes import (failure_reason, frame_quote, quote_metadata, quote_re
 from overnight_risk import TW_HOLIDAYS, _previous_trading_day, _trading_day
 from supabase_db import (
     save_market_top5, get_market_top5, get_market_top5_meta,
-    save_ai_recommend_history, get_completed_ai_learning_history
+    save_ai_recommend_history, get_completed_ai_learning_history,
+    get_universe_cache, save_universe_cache
 )
 from ai import SCORE_VERSION, score_to_stars, trend_label, trade_plan, decision_narrative
 from learning_engine import build_learning_profile, learning_adjustment, LEARNING_VERSION
@@ -40,6 +41,10 @@ FALLBACK_LIMIT = 16
 QUOTE_SECONDS = 24
 BATCH_SECONDS = 12
 SCAN_READ_SECONDS = 27
+UNIVERSE_SECONDS = 8
+UNIVERSE_CACHE_DAYS = 7
+_UNIVERSE_POOLS = {key: ThreadPoolExecutor(max_workers=2) for key in ("twse", "tpex")}
+_UNIVERSE_SLOTS = {key: BoundedSemaphore(2) for key in _UNIVERSE_POOLS}
 _INPUT_POOL = ThreadPoolExecutor(max_workers=3)
 _INPUT_SLOTS = BoundedSemaphore(3)
 _BATCH_LOCK = Lock()
@@ -104,7 +109,7 @@ def _is_common_stock(code: str, name: str = "") -> bool:
 
 
 def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None,
-                      expected=None, source_dates=None) -> List[Dict]:
+                      expected=None, source_dates=None, *, source_errors=None, timeout=3) -> List[Dict]:
     if source_status is not None:
         source_status["twse"] = "error"
     url = "https://www.twse.com.tw/exchangeReport/MI_INDEX"
@@ -113,10 +118,12 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
         params["date"] = expected.strftime("%Y%m%d")
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=3)
+        response = requests.get(url, params=params, headers=headers, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
-    except Exception:
+    except (requests.RequestException, ValueError) as exc:
+        if source_errors is not None:
+            source_errors["twse"] = failure_reason(exc)
         return []
 
     if not isinstance(payload, dict):
@@ -143,7 +150,7 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
             continue
         fields = table.get("fields") or []
         data_rows = table.get("data") or []
-        if "證券代號" not in fields or "證券名稱" not in fields:
+        if not {"證券代號", "證券名稱", "成交金額"}.issubset(fields):
             continue
         if source_status is not None and source_status["twse"] != "ok":
             source_status["twse"] = "ok" if data_rows else "empty"
@@ -184,16 +191,18 @@ def _exchange_trade_date(value):
 
 
 def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None,
-                      expected=None, source_dates=None) -> List[Dict]:
+                      expected=None, source_dates=None, *, source_errors=None, timeout=3) -> List[Dict]:
     if source_status is not None:
         source_status["tpex"] = "error"
     url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
-        response = requests.get(url, headers=headers, timeout=3)
+        response = requests.get(url, headers=headers, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
-    except Exception:
+    except (requests.RequestException, ValueError) as exc:
+        if source_errors is not None:
+            source_errors["tpex"] = failure_reason(exc)
         return []
 
     if not isinstance(payload, list):
@@ -218,12 +227,16 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     if raw_counts is not None:
         raw_counts["tpex"] += len(payload)
     rows: List[Dict] = []
+    malformed = False
     for item in payload:
         if not isinstance(item, dict):
             continue
         code = str(item.get("SecuritiesCompanyCode") or item.get("代號") or "").strip()
         name = str(item.get("CompanyName") or item.get("名稱") or "").strip()
         if not _is_common_stock(code, name):
+            continue
+        if "TransactionAmount" not in item and "成交金額" not in item:
+            malformed = True
             continue
         rows.append({
             "symbol": code,
@@ -233,15 +246,62 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
             "volume": _to_number(item.get("TradingShares") or item.get("成交股數")),
             "close": _to_number(item.get("Close") or item.get("收盤")),
         })
+    if malformed and source_status is not None:
+        source_status["tpex"] = "invalid_response"
     return rows
 
 
-def get_market_universe(diagnostics: Optional[Dict] = None, expected=None) -> List[Dict]:
-    raw_counts = Counter(twse=0, tpex=0) if diagnostics is not None else None
-    source_status = {} if diagnostics is not None else None
-    source_dates = {"twse": None, "tpex": None} if diagnostics is not None else None
-    rows = fetch_twse_quotes(raw_counts, source_status, expected, source_dates)
-    rows += fetch_tpex_quotes(raw_counts, source_status, expected, source_dates)
+def _fetch_universe_source(key, fetch, expected, deadline, attempts):
+    for _ in range(2):
+        started = monotonic()
+        remaining = deadline - started
+        if remaining <= 0:
+            break
+        counts, status, dates, errors = Counter(), {}, {}, {}
+        rows = fetch(counts, status, expected, dates, source_errors=errors,
+                     timeout=(min(2, remaining / 2), min(3, remaining / 2)))
+        outcome = status.get(key, "error")
+        if outcome == "ok" and not rows:
+            outcome = "no_common_stocks"
+        reason = errors.get(key) or (None if outcome == "ok" else outcome)
+        attempts.append({"status": outcome, "reason": reason, "elapsed_seconds": round(monotonic()-started, 3)})
+        if reason not in {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError",
+                          "http_429", "http_500", "http_502", "http_503", "http_504"}:
+            break
+    if not attempts:
+        return [], 0, "deadline_exceeded", None
+    return rows, counts[key], outcome, dates.get(key)
+
+
+def get_market_universe(diagnostics: Optional[Dict] = None, expected=None, *, deadline=None) -> List[Dict]:
+    started = monotonic()
+    deadline = min(deadline or started + UNIVERSE_SECONDS, started + UNIVERSE_SECONDS)
+    raw_counts, source_status, source_dates = Counter(), {}, {}
+    attempts = {"twse": [], "tpex": []}
+    sources = {"twse": fetch_twse_quotes, "tpex": fetch_tpex_quotes}
+    jobs = {
+        key: _submit_job(_UNIVERSE_POOLS[key], _UNIVERSE_SLOTS[key], _fetch_universe_source,
+                         key, fetch, expected, deadline, attempts[key])
+        for key, fetch in sources.items()
+    }
+    wait([job for job in jobs.values() if job], timeout=max(0, deadline - monotonic()))
+    rows = []
+    source_elapsed = {}
+    for key, job in jobs.items():
+        source_dates[key] = None
+        source_elapsed[key] = round(monotonic() - started, 3) if job else 0
+        if not job or not job.done():
+            source_status[key] = "deadline_exceeded" if job else "worker_busy"
+            if job:
+                job.cancel()
+            continue
+        try:
+            found, raw_counts[key], source_status[key], source_dates[key] = job.result()
+            rows.extend(found)
+            source_elapsed[key] = round(sum(a["elapsed_seconds"] for a in attempts[key]), 3)
+        except Exception as exc:
+            source_status[key] = "error"
+            attempts[key].append({"status": "error", "reason": failure_reason(exc)})
     counts = Counter(invalid_or_duplicate=0, turnover_excluded=0)
     seen = set()
     clean: List[Dict] = []
@@ -266,6 +326,10 @@ def get_market_universe(diagnostics: Optional[Dict] = None, expected=None) -> Li
             "min_turnover": MIN_TURNOVER,
             "source_fetch_status": source_status,
             "source_trade_dates": source_dates,
+            "source_attempts": {key: list(items) for key, items in attempts.items()},
+            "source_elapsed_seconds": source_elapsed,
+            "elapsed_seconds": round(monotonic() - started, 3),
+            "complete_live": source_status == {"twse": "ok", "tpex": "ok"} and bool(expected),
         }
     return sorted(clean, key=lambda item: item.get("turnover", 0), reverse=True)
 
@@ -276,9 +340,36 @@ def _yf_ticker(row: Dict) -> str:
     return f"{row['symbol']}{suffix}"
 
 
-def _scan_universe(expected):
+def _scan_universe(expected, deadline):
     diagnostics = {}
-    return get_market_universe(diagnostics, expected), diagnostics
+    return get_market_universe(diagnostics, expected, deadline=deadline), diagnostics
+
+
+def _cached_candidates(cache, expected, current, missing):
+    """Older membership is only a preview input. Historical turnover stays in the cache."""
+    if not expected or not cache or cache.get("complete") is not True:
+        return [], None
+    try:
+        trade_day = date.fromisoformat(cache["trade_date"])
+    except (ValueError, KeyError, TypeError):
+        return [], None
+    age = (expected - trade_day).days
+    meta = {"trade_date": trade_day.isoformat(), "age_days": age,
+            "expires_after_trade_date": (trade_day + timedelta(days=UNIVERSE_CACHE_DAYS)).isoformat(),
+            "sources": cache.get("sources"), "count": 0, "usable": 0 <= age <= UNIVERSE_CACHE_DAYS}
+    if not meta["usable"]:
+        return [], meta
+    seen = {row["symbol"] for row in current}
+    rows = []
+    for row in cache.get("candidates", []):
+        if row["market"].lower() not in missing or row["symbol"] in seen:
+            continue
+        seen.add(row["symbol"])
+        rows.append({"symbol": row["symbol"], "name": row["name"], "market": row["market"],
+                     "turnover": 0, "volume": 0, "universe_origin": "cache",
+                     "universe_trade_date": trade_day.isoformat()})
+    return rows, {**meta, "count": len(rows)}
+
 
 
 def _submit_job(pool, slots, fn, *args):
@@ -603,9 +694,10 @@ def detect_market_regime(expected=None) -> Dict:
         "source_notes": source_notes,
     }
 
-def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *, force: bool = False) -> Dict:
+def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *, force: bool = False,
+                     scan_date: str = None) -> Dict:
     """從高成交值候選池批次抓歷史行情，產生 Top5。"""
-    scan_date = today_taipei()
+    scan_date = scan_date or today_taipei()
     requested_limit = max(5, min(int(limit or DEFAULT_CANDIDATE_LIMIT), 150))
     diagnostics = {
         "primary_exclusions": Counter(),
@@ -614,7 +706,6 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *,
     }
     expected, session = quote_session()
     deadline = monotonic() + SCAN_READ_SECONDS
-    universe_future = _submit_job(_INPUT_POOL, _INPUT_SLOTS, _scan_universe, expected)
     learning_future = _submit_job(_INPUT_POOL, _INPUT_SLOTS, get_completed_ai_learning_history, 2000)
     regime_future = _submit_job(_INPUT_POOL, _INPUT_SLOTS, detect_market_regime, expected)
     input_errors = {}
@@ -630,11 +721,29 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *,
             input_errors[key] = failure_reason(exc)
             return default
 
-    universe, universe_info = read_input(universe_future, "universe", ([], {}), min(deadline, monotonic() + 7))
-    diagnostics.update(universe_info or {"universe": {
-        "source_fetch_status": {"twse": "unavailable", "tpex": "unavailable"},
-        "source_trade_dates": {"twse": None, "tpex": None},
-    }})
+    universe, universe_info = _scan_universe(expected, deadline)
+    diagnostics.update(universe_info)
+    universe_meta = diagnostics["universe"]
+    source_status = universe_meta["source_fetch_status"]
+    live_complete = universe_meta.get("complete_live", source_status == {"twse": "ok", "tpex": "ok"})
+    if live_complete and universe and save:
+        try:
+            # Keep sufficient depth for either market without increasing the scan limit.
+            cache_rows = [row for market in ("TWSE", "TPEx")
+                          for row in [item for item in universe if item["market"] == market][:150]]
+            save_universe_cache(expected.isoformat(), cache_rows, universe_meta["source_trade_dates"])
+        except Exception as exc:
+            universe_meta["cache_write_error"] = failure_reason(exc)
+    elif not live_complete and expected:
+        try:
+            cache = get_universe_cache(expected.isoformat())
+            backup, cache_meta = _cached_candidates(
+                cache, expected, universe, {key for key, value in source_status.items() if value != "ok"})
+            universe_meta["cache"] = cache_meta
+            if not save:
+                universe.extend(backup)
+        except Exception as exc:
+            universe_meta["cache_read_error"] = failure_reason(exc)
     candidates = universe[:requested_limit]
     rows: List[Dict] = []
     batch, attempts, quotes, quote_elapsed = _load_scan_quotes(candidates, expected, session, deadline)
@@ -678,6 +787,8 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *,
         data["title"] = f"{code} {data['name']}" if data.get("name") else code
         data["market"] = quote.get("market", "")
         data["turnover"] = quote.get("turnover", 0)
+        data["universe_origin"] = quote.get("universe_origin", "live")
+        data["universe_trade_date"] = quote.get("universe_trade_date", expected.isoformat() if expected else None)
         data["scan_date"] = scan_date
         data["market_regime"] = regime_info.get("regime", "UNKNOWN")
         data["market_regime_reason"] = regime_info.get("reason", "")
@@ -705,9 +816,7 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *,
     eligible_rows = [item for item in rows if item.get("top5_eligible")]
     excluded_rows = [item for item in rows if not item.get("top5_eligible")]
     stored_rows = eligible_rows[:DEFAULT_STORE_COUNT]
-    universe_status = diagnostics.get("universe", {}).get("source_fetch_status", {})
-    complete = (bool(candidates) and not failed_count and not input_errors
-                and universe_status == {"twse": "ok", "tpex": "ok"})
+    complete = not failed_count and not input_errors and live_complete
     # Publish only a complete scan. A partial result can still be inspected in preview.
     publish = save and complete and session != "session_not_complete"
     saved_count = 0

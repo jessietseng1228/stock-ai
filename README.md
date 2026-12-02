@@ -1,6 +1,8 @@
-# 股票 AI 助理 v21.4.1
+# 股票 AI 助理 v21.4.2
 
 本版改善台股行情取數及隔夜市場風險觀測。開發基準為 main 的 v21.3.1。需求與驗收條件見 [Issue #8](https://github.com/jessietseng1228/stock-ai/issues/8)，取數規則、實測數據與 Render 驗證步驟見 [SDS 變更補充](docs/SDS-v21.4.1.md)。
+
+v21.4.2 追加雙市場獨立取數、候選備援與正式掃描紀錄。請參閱 [v21.4.2 SDS](docs/SDS-v21.4.2.md) 的測試與回復順序。
 
 ## 行情與 Top5
 
@@ -13,8 +15,8 @@
 
 **初始化 SQL 僅供全新、空白的隔離 Supabase 測試專案使用。請勿在正式 Supabase 執行。**
 
-1. **Supabase**：在測試專案的 SQL Editor 一次執行 [隔離環境初始化 SQL](sql/v21_4_1_staging_bootstrap.sql)。檔案依序建立自選與操作狀態、Top5 快照、AI 推薦歷史與 Day1／Day5 績效欄位，再套用學習欄位與快照 RPC 權限。此檔已包含編號 SQL，無須另外執行。快照 RPC 僅授權 `service_role`。
-2. **Render**：建立獨立的 Python Web Service，指向 [PR #9](https://github.com/jessietseng1228/stock-ai/pull/9) 的 `codex/v21.4.1-market-reliability` 分支，手動部署待驗證的 PR commit。將 Auto-Deploy 設為 Off，無需建立 Cron Job。Build Command 用 `pip install -r requirements.txt`，Start Command 用 `gunicorn app:app`。設定以下環境變數。
+1. **Supabase**：在測試專案的 SQL Editor 一次執行 [隔離環境初始化 SQL](sql/v21_4_1_staging_bootstrap.sql)。檔案依序建立自選與操作狀態、Top5 快照、AI 推薦歷史與 Day1／Day5 績效欄位，再套用學習欄位與快照 RPC 權限。此檔已包含 v21.4.1 編號 SQL。接著套用 [v21.4.2 migration](supabase/migrations/20261202132910_scan_universe_reliability.sql)。快照與紀錄 RPC 僅授權 `service_role`。
+2. **Render**：建立獨立的 Python Web Service，指向待審查的 `codex/v21.4.2-universe-reliability` 分支，手動部署待驗證的 PR commit。將 Auto-Deploy 設為 Off，無需建立 Cron Job。Build Command 用 `pip install -r requirements.txt`，Start Command 用 `gunicorn app:app`。設定以下環境變數。
 
    | 變數 | 設定 |
    | --- | --- |
@@ -25,7 +27,7 @@
    | `LINE_CHANNEL_ACCESS_TOKEN` | 隔離 LINE 測試 Channel 的 Access Token |
 
 3. **LINE**：使用獨立 Messaging API 測試 Channel，將 Webhook 設為隔離 Render 服務的 HTTPS `/webhook`，按 Verify 後啟用。以測試帳號驗證自選、早報與個股分析。
-4. **驗證**：先確認 `/health` 回報 `v21.4.1`，再以測試專案的 `service_role` 驗證快照 RPC 可執行，並確認 `anon` 與 `authenticated` 均被拒絕。在隔離服務手動呼叫 `/scan_top5_cron` 驗證一般模式。強制重算只透過 HTTPS 的 `X-Top5-Force-Token` Header 傳入授權值，未授權應回 `403`。憑證留在後端設定與授權 Header，避免放入 URL、日誌或儲存庫。其餘案例見 [SDS 變更補充](docs/SDS-v21.4.1.md)。
+4. **驗證**：先確認 `/health` 回報 `v21.4.2`，再以測試專案的 `service_role` 驗證快照 RPC 可執行，並確認 `anon` 與 `authenticated` 均被拒絕。在隔離服務手動呼叫 `/scan_top5_cron` 驗證一般模式。強制重算只透過 HTTPS 的 `X-Top5-Force-Token` Header 傳入授權值，未授權應回 `403`。憑證留在後端設定與授權 Header，避免放入 URL、日誌或儲存庫。其餘案例見 [v21.4.2 SDS](docs/SDS-v21.4.2.md)。
 
 ## 測試
 

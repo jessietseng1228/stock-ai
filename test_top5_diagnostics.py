@@ -20,7 +20,7 @@ class Top5DiagnosticsTests(unittest.TestCase):
     def setUp(self):
         self.date = "2026-11-14"
         self.quotes = [
-            {"symbol": str(code), "turnover": 200_000_000, "volume": 0}
+            {"symbol": str(code), "turnover": 200_000_000, "volume": 0, "market": "TWSE"}
             for code in range(2300, 2305)
         ]
         self.enterContext(patch("market_scan.today_taipei", return_value=self.date))
@@ -34,6 +34,10 @@ class Top5DiagnosticsTests(unittest.TestCase):
         self.fallback = self.enterContext(patch("market_scan.recover_quote", side_effect=self.failed_quote))
         self.save = self.enterContext(patch("market_scan.save_market_top5"))
         self.save_history = self.enterContext(patch("market_scan.save_ai_recommend_history"))
+        self.cache_save = self.enterContext(patch("market_scan.save_universe_cache"))
+        self.cache_read = self.enterContext(patch("market_scan.get_universe_cache", return_value=None))
+        self.run_start = self.enterContext(patch("app.start_top5_scan_run", return_value={"started": True}))
+        self.run_finish = self.enterContext(patch("app.finish_top5_scan_run"))
 
     def failed_quote(self, ticker, expected, session, *args):
         return [quote_result("Yahoo Chart", expected, session, reason="empty")]
@@ -66,6 +70,9 @@ class Top5DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["saved_count"], 0)
         self.save.assert_not_called()
         self.save_history.assert_not_called()
+        self.cache_save.assert_not_called()
+        self.run_start.assert_not_called()
+        self.run_finish.assert_not_called()
         diagnostics = result["diagnostics"]
         universe = diagnostics["universe"]
         self.assertEqual(universe["raw_count"], 8)
@@ -178,14 +185,14 @@ class Top5DiagnosticsTests(unittest.TestCase):
                 response = self.client.get("/scan_top5_cron?limit=12")
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.get_json()["mode"], "official")
-                scan.assert_called_once_with(limit=12, save=True, force=False)
+                scan.assert_called_once_with(limit=12, save=True, force=False, scan_date=scan.call_args.kwargs["scan_date"])
             scan.reset_mock()
             with patch.dict("os.environ", {"TOP5_FORCE_SECRET": "fixture-token"}):
                 response = self.client.post("/scan_top5_cron?force=true",
                                             headers={"X-Top5-Force-Token": "fixture-token"})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.get_json()["mode"], "official_force")
-                scan.assert_called_once_with(limit=60, save=True, force=True)
+                scan.assert_called_once_with(limit=60, save=True, force=True, scan_date=scan.call_args.kwargs["scan_date"])
 
     def test_fallback_is_bounded_in_both_modes(self):
         from market_scan import scan_market_top5
@@ -203,7 +210,8 @@ class Top5DiagnosticsTests(unittest.TestCase):
     def test_complete_zero_result_is_saved(self):
         from market_scan import scan_market_top5
 
-        quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"}}}
+        quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"},
+                               "source_trade_dates": {"twse": str(self.expected), "tpex": str(self.expected)}}}
         self.fallback.side_effect = lambda *args: [self.valid_quote("TWSE")]
         self.save.return_value = 0
         self.save_history.return_value = {"saved_count": 0}
@@ -212,13 +220,15 @@ class Top5DiagnosticsTests(unittest.TestCase):
             result = scan_market_top5(limit=30, save=True)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["eligible_count"], 0)
+        self.cache_save.assert_called_once()
         self.save.assert_called_once_with(self.date, [], force=False)
         self.save_history.assert_called_once_with(self.date, [], limit=5)
 
     def test_snapshot_write_failure_never_writes_history(self):
         from market_scan import scan_market_top5
 
-        quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"}}}
+        quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"},
+                               "source_trade_dates": {"twse": str(self.expected), "tpex": str(self.expected)}}}
         self.fallback.side_effect = lambda *args: [self.valid_quote("TWSE")]
         self.save.side_effect = RuntimeError("private database error")
         with patch("market_scan._scan_universe", return_value=(self.quotes, quotes)):
@@ -261,9 +271,9 @@ class Top5DiagnosticsTests(unittest.TestCase):
 
         response = Mock()
         response.json.return_value = [
-            {"Date": "1151116", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊"},
-            {"Date": "1151112", "SecuritiesCompanyCode": "6488", "CompanyName": "環球晶"},
-            {"Date": "1151113", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊"},
+            {"Date": "1151116", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊", "TransactionAmount": "123"},
+            {"Date": "1151112", "SecuritiesCompanyCode": "6488", "CompanyName": "環球晶", "TransactionAmount": "123"},
+            {"Date": "1151113", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊", "TransactionAmount": "123"},
         ]
         status, dates = {}, {}
         with patch("market_scan.requests.get", return_value=response):
@@ -275,7 +285,12 @@ class Top5DiagnosticsTests(unittest.TestCase):
     def test_source_failure_is_distinct_from_empty(self):
         empty_twse = Mock()
         empty_twse.json.return_value = {"stat": "OK", "date": "20261113", "tables": []}
-        with patch("market_scan.requests.get", side_effect=[empty_twse, TimeoutError("private details")]):
+        def fetch(url, **kwargs):
+            if "twse" in url:
+                return empty_twse
+            raise TimeoutError("private details")
+
+        with patch("market_scan.requests.get", side_effect=fetch):
             diagnostics = self.client.get("/scan_top5?limit=30").get_json()["diagnostics"]
         self.assertEqual(diagnostics["universe"]["raw_count"], 0)
         self.assertEqual(diagnostics["universe"]["source_fetch_status"], {"twse": "empty", "tpex": "error"})

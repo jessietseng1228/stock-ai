@@ -1,8 +1,10 @@
 import os
 import re
 import json
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from supabase import create_client, Client
+from supabase.lib.client_options import ClientOptions
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
@@ -11,6 +13,53 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Missing SUPABASE_URL or SUPABASE_KEY")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+_scan_state = create_client(SUPABASE_URL, SUPABASE_KEY, options=ClientOptions(
+    postgrest_client_timeout=2, auto_refresh_token=False, persist_session=False,
+))
+
+
+def get_universe_cache(expected_trade_date):
+    rows = (_scan_state.table("top5_universe_cache").select("trade_date,complete,sources,candidates")
+            .eq("complete", True).lte("trade_date", expected_trade_date)
+            .order("trade_date", desc=True).limit(1).execute().data)
+    return rows[0] if rows else None
+
+
+def save_universe_cache(trade_date, candidates, sources):
+    _scan_state.table("top5_universe_cache").upsert({
+        "trade_date": trade_date, "captured_at": datetime.now(timezone.utc).isoformat(),
+        "complete": True, "sources": sources, "candidates": candidates,
+    }, on_conflict="trade_date").execute()
+
+
+def start_top5_scan_run(run_id, scan_date, force):
+    return _scan_state.rpc("start_top5_scan_run", {
+        "p_run_id": run_id, "p_scan_date": scan_date, "p_force": force,
+    }).execute().data
+
+
+def finish_top5_scan_run(run_id, status, reason, elapsed_ms, expected_trade_date, sources):
+    rows = (_scan_state.table("top5_scan_runs").update({
+        "status": status, "reason": reason, "elapsed_ms": elapsed_ms,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "expected_trade_date": expected_trade_date, "sources": sources,
+    }).eq("run_id", run_id).eq("status", "running").execute().data)
+    if not rows:
+        raise RuntimeError("Scan run no longer active")
+
+
+def get_top5_scan_run(scan_date):
+    rows = (_scan_state.table("top5_scan_runs")
+            .select("run_id,status,started_at,finished_at,expected_trade_date,elapsed_ms,reason,sources")
+            .eq("scan_date", scan_date).order("started_at", desc=True)
+            .order("run_id", desc=True).limit(1).execute().data)
+    if not isinstance(rows, list) or not rows:
+        return None
+    row = rows[0]
+    if row["status"] == "running" and datetime.now(timezone.utc) - datetime.fromisoformat(
+            row["started_at"]) >= timedelta(minutes=5):
+        return {**row, "status": "failed", "reason": "lease_expired"}
+    return row
 
 
 def normalize_stock_id(stock_id: str) -> str:
