@@ -132,6 +132,26 @@ def _live_universe_complete(meta, expected):
                and counts.get(key, 0) >= MIN_VALID_UNIVERSE_ROWS for key in UNIVERSE_MARKETS)
 
 
+def _record_invalid_market_row(diagnostics, reason):
+    diagnostics["invalid_row_count"] = diagnostics.get("invalid_row_count", 0) + 1
+    diagnostics.setdefault("invalid_sample_reason", reason)
+
+
+def _too_many_invalid_market_rows(valid_count, invalid_count):
+    # At most 1% of identifiable common-stock rows may be invalid.
+    return invalid_count * 100 > valid_count + invalid_count
+
+
+def _finish_market_rows(key, rows, status, errors, invalid, schema_error=False):
+    if errors is not None:
+        errors.update(invalid)
+    if status is not None and (schema_error or _too_many_invalid_market_rows(
+            len({row["symbol"] for row in rows}), invalid.get("invalid_row_count", 0))):
+        status[key] = "invalid_response"
+    if schema_error and errors is not None:
+        errors[key] = "missing_required_fields"
+
+
 def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None,
                       expected=None, source_dates=None, *, source_errors=None, timeout=3) -> List[Dict]:
     if source_status is not None:
@@ -169,7 +189,8 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     if source_status is not None:
         source_status["twse"] = "empty" if not tables else "error"
     rows: List[Dict] = []
-    malformed = False
+    invalid = {}
+    schema_error = False
     for table in tables:
         if not isinstance(table, dict):
             continue
@@ -178,7 +199,7 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
         if not isinstance(fields, list) or not {"證券代號", "證券名稱"}.issubset(fields):
             continue
         if not {"成交金額", "成交股數"}.issubset(fields) or not isinstance(data_rows, list):
-            malformed = True
+            schema_error = True
             continue
         if source_status is not None and source_status["twse"] != "ok":
             source_status["twse"] = "ok" if data_rows else "empty"
@@ -188,25 +209,20 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
             fields.index(field) for field in ("證券代號", "證券名稱", "成交金額", "成交股數")
         )
         for row in data_rows:
-            if not isinstance(row, list) or len(row) <= max(idx_code, idx_name):
-                malformed = True
+            if not isinstance(row, list) or len(row) <= idx_code:
                 continue
             code = str(row[idx_code] or "").strip()
-            name = str(row[idx_name] or "").strip()
-            if not code or not name:
-                malformed = True
-                continue
+            name = str(row[idx_name] or "").strip() if len(row) > idx_name else ""
             if not _is_common_stock(code, name):
                 continue
             turnover = _market_amount(row[idx_value]) if len(row) > idx_value else None
             volume = _market_amount(row[idx_volume]) if len(row) > idx_volume else None
-            if turnover is None or volume is None:
-                malformed = True
+            if not name or turnover is None or volume is None:
+                _record_invalid_market_row(invalid, "invalid_required_fields")
                 continue
             rows.append({"symbol": code, "name": name, "market": "TWSE",
                          "turnover": turnover, "volume": volume})
-    if malformed and source_status is not None:
-        source_status["twse"] = "invalid_response"
+    _finish_market_rows("twse", rows, source_status, source_errors, invalid, schema_error)
     return rows
 
 
@@ -238,7 +254,7 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
 
     if not isinstance(payload, list):
         return []
-    malformed = False
+    invalid = {}
     if expected and payload:
         by_date = {}
         for item in payload:
@@ -246,14 +262,16 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
                 observed = _exchange_trade_date(item.get("Date"))
                 if observed and observed <= expected:
                     by_date.setdefault(observed, []).append(item)
-                elif observed is None:
-                    malformed = True
-            else:
-                malformed = True
+                elif observed is None and _is_common_stock(
+                        item.get("SecuritiesCompanyCode") or item.get("代號"),
+                        item.get("CompanyName") or item.get("名稱")):
+                    _record_invalid_market_row(invalid, "invalid_trade_date")
         actual = max(by_date, default=None)
         if source_dates is not None:
             source_dates["tpex"] = actual.isoformat() if actual else None
         if actual != expected:
+            if source_errors is not None:
+                source_errors.update(invalid)
             if source_status is not None:
                 source_status["tpex"] = "stale" if actual else "date_unverified"
             return []
@@ -265,24 +283,19 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     rows: List[Dict] = []
     for item in payload:
         if not isinstance(item, dict):
-            malformed = True
             continue
         code = str(item.get("SecuritiesCompanyCode") or item.get("代號") or "").strip()
         name = str(item.get("CompanyName") or item.get("名稱") or "").strip()
-        if not code or not name:
-            malformed = True
-            continue
         if not _is_common_stock(code, name):
             continue
         turnover = _market_amount(item.get("TransactionAmount", item.get("成交金額")))
         volume = _market_amount(item.get("TradingShares", item.get("成交股數")))
-        if turnover is None or volume is None:
-            malformed = True
+        if not name or turnover is None or volume is None:
+            _record_invalid_market_row(invalid, "invalid_required_fields")
             continue
         rows.append({"symbol": code, "name": name, "market": "TPEx",
                      "turnover": turnover, "volume": volume})
-    if malformed and source_status is not None:
-        source_status["tpex"] = "invalid_response"
+    _finish_market_rows("tpex", rows, source_status, source_errors, invalid)
     return rows
 
 
@@ -300,7 +313,9 @@ def _fetch_universe_source(key, fetch, expected, deadline, attempts):
             outcome = "no_common_stocks"
         reason = errors.get(key) or (None if outcome == "ok" else outcome)
         attempts.append({"status": outcome, "reason": reason, "trade_date": dates.get(key),
-                         "elapsed_seconds": round(monotonic()-started, 3)})
+                         "elapsed_seconds": round(monotonic()-started, 3),
+                         "invalid_row_count": errors.get("invalid_row_count", 0),
+                         "invalid_sample_reason": errors.get("invalid_sample_reason")})
         if reason not in {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError",
                           "http_429", "http_500", "http_502", "http_503", "http_504"}:
             break

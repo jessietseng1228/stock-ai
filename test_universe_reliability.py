@@ -282,3 +282,70 @@ class UniverseReliabilityTests(unittest.TestCase):
             run = supabase_db.get_top5_scan_run(str(DAY))
             self.assertEqual((run["status"], run["reason"]), ("failed", "lease_expired"))
             query.update.assert_not_called()
+
+
+    def test_large_market_feeds_tolerate_isolated_bad_rows_and_cache_only_valid_symbols(self):
+        import market_scan as market
+
+        fields = ["證券代號", "證券名稱", "成交金額", "成交股數"]
+        twse = [[str(n), "測試", 200_000_000, 100] for n in range(1000, 2088)]
+        twse += [[], ["", "小計"], ["2999", "測試", "NaN", 100]]
+        tpex = [{"Date": "1151202", "SecuritiesCompanyCode": str(n), "CompanyName": "測試",
+                 "TransactionAmount": 200_000_000, "TradingShares": 100} for n in range(3000, 3886)]
+        tpex += [{"SecuritiesCompanyCode": "0050", "CompanyName": "ETF", "Date": "broken"},
+                 {"SecuritiesCompanyCode": "3999", "CompanyName": "測試", "Date": "broken"}]
+
+        def fetch(url, **kwargs):
+            response = Mock()
+            response.json.return_value = (
+                {"date": "20261202", "tables": [{"fields": fields, "data": twse}]}
+                if "twse" in url else tpex)
+            return response
+
+        with (patch.object(market.requests, "get", side_effect=fetch),
+              patch.object(market, "quote_session", return_value=(DAY, "completed")),
+              patch.object(market, "get_completed_ai_learning_history", return_value=[]),
+              patch.object(market, "detect_market_regime", return_value={}),
+              patch.object(market, "_batch_download", return_value=None),
+              patch.object(market, "recover_quote", return_value=[]),
+              patch.object(market, "save_universe_cache") as cache):
+            result = market.scan_market_top5(limit=5)
+        info = result["diagnostics"]["universe"]
+        self.assertTrue(info["complete_live"])
+        self.assertEqual(info["source_valid_stock_counts"], {"twse": 1088, "tpex": 886})
+        for key, reason in (("twse", "invalid_required_fields"), ("tpex", "invalid_trade_date")):
+            self.assertEqual(info["source_attempts"][key][0]["invalid_row_count"], 1)
+            self.assertEqual(info["source_attempts"][key][0]["invalid_sample_reason"], reason)
+        cache.assert_called_once()
+        symbols = {row["symbol"] for row in cache.call_args.args[1]}
+        self.assertEqual(len(symbols), 300)
+        self.assertTrue({"2999", "3999", "0050"}.isdisjoint(symbols))
+
+    def test_market_parser_rejects_truncation_schema_date_and_high_invalid_ratio(self):
+        import market_scan as market
+
+        fields = ["證券代號", "證券名稱", "成交金額", "成交股數"]
+        valid = [[str(n), "測試", 200_000_000, 100] for n in range(1000, 1100)]
+        tpex = [{"Date": "1151202", "SecuritiesCompanyCode": str(n), "CompanyName": "測試",
+                 "TransactionAmount": 200_000_000, "TradingShares": 100} for n in range(2000, 2100)]
+        for columns, data, trade_date, status, count in (
+            (fields, valid[:99], "20261202", "ok", 99),
+            (fields[:-1], valid, "20261202", "invalid_response", 0),
+            (fields, valid, "20261201", "stale", 0),
+            (fields, valid + [["1100", "測試", "NaN", 100], ["1101", "測試", 100, "NaN"]],
+             "20261202", "invalid_response", 100),
+        ):
+            def fetch(url, **kwargs):
+                response = Mock()
+                response.json.return_value = (
+                    {"date": trade_date, "tables": [{"fields": columns, "data": data}]}
+                    if "twse" in url else tpex)
+                return response
+
+            with self.subTest(status=status, count=count), patch.object(market.requests, "get", side_effect=fetch):
+                diagnostics = {}
+                market.get_market_universe(diagnostics, DAY)
+                info = diagnostics["universe"]
+                self.assertFalse(info["complete_live"])
+                self.assertEqual(info["source_fetch_status"], {"twse": status, "tpex": "ok"})
+                self.assertEqual(info["source_valid_stock_counts"], {"twse": count, "tpex": 100})
