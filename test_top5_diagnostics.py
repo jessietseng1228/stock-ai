@@ -20,7 +20,7 @@ class Top5DiagnosticsTests(unittest.TestCase):
     def setUp(self):
         self.date = "2026-11-14"
         self.quotes = [
-            {"symbol": str(code), "turnover": 200_000_000, "volume": 0, "market": "TWSE"}
+            {"symbol": str(code), "turnover": 200_000_000, "volume": 0, "market": "TWSE", "name": "測試"}
             for code in range(2300, 2305)
         ]
         self.enterContext(patch("market_scan.today_taipei", return_value=self.date))
@@ -50,11 +50,11 @@ class Top5DiagnosticsTests(unittest.TestCase):
     def exchange_response(self, url, **kwargs):
         response = Mock()
         if "twse.com.tw" in url:
-            rows = [[q["symbol"], "測試", q["turnover"]] for q in self.quotes]
-            rows.extend([["0050", "ETF", 200_000_000], ["2400", "測試", 0], rows[0]])
+            rows = [[q["symbol"], "測試", q["turnover"], 1000000] for q in self.quotes]
+            rows.extend([["0050", "ETF", 200_000_000, 1000000], ["2400", "測試", 0, 0], rows[0]])
             response.json.return_value = {
                 "date": self.expected.strftime("%Y%m%d"),
-                "tables": [{"fields": ["證券代號", "證券名稱", "成交金額"], "data": rows}]
+                "tables": [{"fields": ["證券代號", "證券名稱", "成交金額", "成交股數"], "data": rows}]
             }
         else:
             response.json.return_value = []
@@ -211,7 +211,8 @@ class Top5DiagnosticsTests(unittest.TestCase):
         from market_scan import scan_market_top5
 
         quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"},
-                               "source_trade_dates": {"twse": str(self.expected), "tpex": str(self.expected)}}}
+                               "source_trade_dates": {"twse": str(self.expected), "tpex": str(self.expected)},
+                               "source_valid_stock_counts": {"twse": 100, "tpex": 100}}}
         self.fallback.side_effect = lambda *args: [self.valid_quote("TWSE")]
         self.save.return_value = 0
         self.save_history.return_value = {"saved_count": 0}
@@ -228,7 +229,8 @@ class Top5DiagnosticsTests(unittest.TestCase):
         from market_scan import scan_market_top5
 
         quotes = {"universe": {"source_fetch_status": {"twse": "ok", "tpex": "ok"},
-                               "source_trade_dates": {"twse": str(self.expected), "tpex": str(self.expected)}}}
+                               "source_trade_dates": {"twse": str(self.expected), "tpex": str(self.expected)},
+                               "source_valid_stock_counts": {"twse": 100, "tpex": 100}}}
         self.fallback.side_effect = lambda *args: [self.valid_quote("TWSE")]
         self.save.side_effect = RuntimeError("private database error")
         with patch("market_scan._scan_universe", return_value=(self.quotes, quotes)):
@@ -271,9 +273,9 @@ class Top5DiagnosticsTests(unittest.TestCase):
 
         response = Mock()
         response.json.return_value = [
-            {"Date": "1151116", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊", "TransactionAmount": "123"},
-            {"Date": "1151112", "SecuritiesCompanyCode": "6488", "CompanyName": "環球晶", "TransactionAmount": "123"},
-            {"Date": "1151113", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊", "TransactionAmount": "123"},
+            {"Date": "1151116", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊", "TransactionAmount": "123", "TradingShares": "100"},
+            {"Date": "1151112", "SecuritiesCompanyCode": "6488", "CompanyName": "環球晶", "TransactionAmount": "123", "TradingShares": "100"},
+            {"Date": "1151113", "SecuritiesCompanyCode": "5274", "CompanyName": "信驊", "TransactionAmount": "123", "TradingShares": "100"},
         ]
         status, dates = {}, {}
         with patch("market_scan.requests.get", return_value=response):

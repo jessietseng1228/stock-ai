@@ -43,6 +43,9 @@ BATCH_SECONDS = 12
 SCAN_READ_SECONDS = 27
 UNIVERSE_SECONDS = 8
 UNIVERSE_CACHE_DAYS = 7
+# A dated but truncated feed must not certify an entire market.
+MIN_VALID_UNIVERSE_ROWS = 100
+UNIVERSE_MARKETS = {"twse": "TWSE", "tpex": "TPEx"}
 _UNIVERSE_POOLS = {key: ThreadPoolExecutor(max_workers=2) for key in ("twse", "tpex")}
 _UNIVERSE_SLOTS = {key: BoundedSemaphore(2) for key in _UNIVERSE_POOLS}
 _INPUT_POOL = ThreadPoolExecutor(max_workers=3)
@@ -108,6 +111,27 @@ def _is_common_stock(code: str, name: str = "") -> bool:
     return not any(word in name.upper() for word in bad_words)
 
 
+def _market_amount(value):
+    """Validate the numeric fields used for candidate ranking and volume."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(str(value).replace(",", "").strip())
+    except ValueError:
+        return None
+    return number if math.isfinite(number) and number >= 0 and number.is_integer() else None
+
+
+def _live_universe_complete(meta, expected):
+    if expected is None:
+        return False
+    statuses = meta.get("source_fetch_status", {})
+    dates = meta.get("source_trade_dates", {})
+    counts = meta.get("source_valid_stock_counts", {})
+    return all(statuses.get(key) == "ok" and dates.get(key) == expected.isoformat()
+               and counts.get(key, 0) >= MIN_VALID_UNIVERSE_ROWS for key in UNIVERSE_MARKETS)
+
+
 def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optional[Dict] = None,
                       expected=None, source_dates=None, *, source_errors=None, timeout=3) -> List[Dict]:
     if source_status is not None:
@@ -145,37 +169,44 @@ def fetch_twse_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     if source_status is not None:
         source_status["twse"] = "empty" if not tables else "error"
     rows: List[Dict] = []
+    malformed = False
     for table in tables:
         if not isinstance(table, dict):
             continue
         fields = table.get("fields") or []
         data_rows = table.get("data") or []
-        if not {"證券代號", "證券名稱", "成交金額"}.issubset(fields):
+        if not isinstance(fields, list) or not {"證券代號", "證券名稱"}.issubset(fields):
+            continue
+        if not {"成交金額", "成交股數"}.issubset(fields) or not isinstance(data_rows, list):
+            malformed = True
             continue
         if source_status is not None and source_status["twse"] != "ok":
             source_status["twse"] = "ok" if data_rows else "empty"
         if raw_counts is not None:
             raw_counts["twse"] += len(data_rows)
-        idx_code = fields.index("證券代號")
-        idx_name = fields.index("證券名稱")
-        idx_value = fields.index("成交金額") if "成交金額" in fields else None
-        idx_volume = fields.index("成交股數") if "成交股數" in fields else None
-        idx_close = fields.index("收盤價") if "收盤價" in fields else None
+        idx_code, idx_name, idx_value, idx_volume = (
+            fields.index(field) for field in ("證券代號", "證券名稱", "成交金額", "成交股數")
+        )
         for row in data_rows:
             if not isinstance(row, list) or len(row) <= max(idx_code, idx_name):
+                malformed = True
                 continue
-            code = str(row[idx_code]).strip()
-            name = str(row[idx_name]).strip()
+            code = str(row[idx_code] or "").strip()
+            name = str(row[idx_name] or "").strip()
+            if not code or not name:
+                malformed = True
+                continue
             if not _is_common_stock(code, name):
                 continue
-            rows.append({
-                "symbol": code,
-                "name": name,
-                "market": "TWSE",
-                "turnover": _to_number(row[idx_value]) if idx_value is not None and len(row) > idx_value else 0,
-                "volume": _to_number(row[idx_volume]) if idx_volume is not None and len(row) > idx_volume else 0,
-                "close": _to_number(row[idx_close]) if idx_close is not None and len(row) > idx_close else 0,
-            })
+            turnover = _market_amount(row[idx_value]) if len(row) > idx_value else None
+            volume = _market_amount(row[idx_volume]) if len(row) > idx_volume else None
+            if turnover is None or volume is None:
+                malformed = True
+                continue
+            rows.append({"symbol": code, "name": name, "market": "TWSE",
+                         "turnover": turnover, "volume": volume})
+    if malformed and source_status is not None:
+        source_status["twse"] = "invalid_response"
     return rows
 
 
@@ -207,6 +238,7 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
 
     if not isinstance(payload, list):
         return []
+    malformed = False
     if expected and payload:
         by_date = {}
         for item in payload:
@@ -214,6 +246,10 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
                 observed = _exchange_trade_date(item.get("Date"))
                 if observed and observed <= expected:
                     by_date.setdefault(observed, []).append(item)
+                elif observed is None:
+                    malformed = True
+            else:
+                malformed = True
         actual = max(by_date, default=None)
         if source_dates is not None:
             source_dates["tpex"] = actual.isoformat() if actual else None
@@ -227,25 +263,24 @@ def fetch_tpex_quotes(raw_counts: Optional[Counter] = None, source_status: Optio
     if raw_counts is not None:
         raw_counts["tpex"] += len(payload)
     rows: List[Dict] = []
-    malformed = False
     for item in payload:
         if not isinstance(item, dict):
+            malformed = True
             continue
         code = str(item.get("SecuritiesCompanyCode") or item.get("代號") or "").strip()
         name = str(item.get("CompanyName") or item.get("名稱") or "").strip()
-        if not _is_common_stock(code, name):
-            continue
-        if "TransactionAmount" not in item and "成交金額" not in item:
+        if not code or not name:
             malformed = True
             continue
-        rows.append({
-            "symbol": code,
-            "name": name,
-            "market": "TPEx",
-            "turnover": _to_number(item.get("TransactionAmount") or item.get("成交金額")),
-            "volume": _to_number(item.get("TradingShares") or item.get("成交股數")),
-            "close": _to_number(item.get("Close") or item.get("收盤")),
-        })
+        if not _is_common_stock(code, name):
+            continue
+        turnover = _market_amount(item.get("TransactionAmount", item.get("成交金額")))
+        volume = _market_amount(item.get("TradingShares", item.get("成交股數")))
+        if turnover is None or volume is None:
+            malformed = True
+            continue
+        rows.append({"symbol": code, "name": name, "market": "TPEx",
+                     "turnover": turnover, "volume": volume})
     if malformed and source_status is not None:
         source_status["tpex"] = "invalid_response"
     return rows
@@ -264,7 +299,8 @@ def _fetch_universe_source(key, fetch, expected, deadline, attempts):
         if outcome == "ok" and not rows:
             outcome = "no_common_stocks"
         reason = errors.get(key) or (None if outcome == "ok" else outcome)
-        attempts.append({"status": outcome, "reason": reason, "elapsed_seconds": round(monotonic()-started, 3)})
+        attempts.append({"status": outcome, "reason": reason, "trade_date": dates.get(key),
+                         "elapsed_seconds": round(monotonic()-started, 3)})
         if reason not in {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError",
                           "http_429", "http_500", "http_502", "http_503", "http_504"}:
             break
@@ -287,6 +323,7 @@ def get_market_universe(diagnostics: Optional[Dict] = None, expected=None, *, de
     wait([job for job in jobs.values() if job], timeout=max(0, deadline - monotonic()))
     rows = []
     source_elapsed = {}
+    valid_counts = dict.fromkeys(UNIVERSE_MARKETS, 0)
     for key, job in jobs.items():
         source_dates[key] = None
         source_elapsed[key] = round(monotonic() - started, 3) if job else 0
@@ -297,7 +334,19 @@ def get_market_universe(diagnostics: Optional[Dict] = None, expected=None, *, de
             continue
         try:
             found, raw_counts[key], source_status[key], source_dates[key] = job.result()
-            rows.extend(found)
+            valid = []
+            for row in found:
+                if (not isinstance(row, dict) or row.get("market") != UNIVERSE_MARKETS[key]
+                        or not row.get("name") or not _is_common_stock(row.get("symbol"), row["name"])):
+                    continue
+                turnover = _market_amount(row.get("turnover"))
+                volume = _market_amount(row.get("volume"))
+                if turnover is not None and volume is not None:
+                    valid.append({**row, "turnover": turnover, "volume": volume})
+            if len(valid) != len(found):
+                source_status[key] = "invalid_response"
+            valid_counts[key] = len({row["symbol"] for row in valid})
+            rows.extend(valid)
             source_elapsed[key] = round(sum(a["elapsed_seconds"] for a in attempts[key]), 3)
         except Exception as exc:
             source_status[key] = "error"
@@ -329,8 +378,10 @@ def get_market_universe(diagnostics: Optional[Dict] = None, expected=None, *, de
             "source_attempts": {key: list(items) for key, items in attempts.items()},
             "source_elapsed_seconds": source_elapsed,
             "elapsed_seconds": round(monotonic() - started, 3),
-            "complete_live": source_status == {"twse": "ok", "tpex": "ok"} and bool(expected),
+            "source_valid_stock_counts": valid_counts,
+            "minimum_valid_stocks_per_market": MIN_VALID_UNIVERSE_ROWS,
         }
+        diagnostics["universe"]["complete_live"] = _live_universe_complete(diagnostics["universe"], expected)
     return sorted(clean, key=lambda item: item.get("turnover", 0), reverse=True)
 
 
@@ -357,12 +408,16 @@ def _cached_candidates(cache, expected, current, missing):
     meta = {"trade_date": trade_day.isoformat(), "age_days": age,
             "expires_after_trade_date": (trade_day + timedelta(days=UNIVERSE_CACHE_DAYS)).isoformat(),
             "sources": cache.get("sources"), "count": 0, "usable": 0 <= age <= UNIVERSE_CACHE_DAYS}
+    if cache.get("sources") != dict.fromkeys(UNIVERSE_MARKETS, trade_day.isoformat()):
+        return [], {**meta, "usable": False, "reason": "source_date_mismatch"}
     if not meta["usable"]:
         return [], meta
     seen = {row["symbol"] for row in current}
     rows = []
     for row in cache.get("candidates", []):
-        if row["market"].lower() not in missing or row["symbol"] in seen:
+        if not isinstance(row, dict) or not row.get("name") or not _is_common_stock(row.get("symbol"), row["name"]):
+            continue
+        if row.get("market") not in UNIVERSE_MARKETS.values() or row["market"].lower() not in missing or row["symbol"] in seen:
             continue
         seen.add(row["symbol"])
         rows.append({"symbol": row["symbol"], "name": row["name"], "market": row["market"],
@@ -725,20 +780,25 @@ def scan_market_top5(limit: int = DEFAULT_CANDIDATE_LIMIT, save: bool = True, *,
     diagnostics.update(universe_info)
     universe_meta = diagnostics["universe"]
     source_status = universe_meta["source_fetch_status"]
-    live_complete = universe_meta.get("complete_live", source_status == {"twse": "ok", "tpex": "ok"})
+    live_complete = _live_universe_complete(universe_meta, expected)
+    universe_meta["complete_live"] = live_complete
+    universe_meta["cache_written"] = False
     if live_complete and universe and save:
         try:
             # Keep sufficient depth for either market without increasing the scan limit.
-            cache_rows = [row for market in ("TWSE", "TPEx")
+            cache_rows = [{key: row[key] for key in ("symbol", "name", "market")} for market in UNIVERSE_MARKETS.values()
                           for row in [item for item in universe if item["market"] == market][:150]]
             save_universe_cache(expected.isoformat(), cache_rows, universe_meta["source_trade_dates"])
+            universe_meta["cache_written"] = True
         except Exception as exc:
             universe_meta["cache_write_error"] = failure_reason(exc)
     elif not live_complete and expected:
         try:
             cache = get_universe_cache(expected.isoformat())
             backup, cache_meta = _cached_candidates(
-                cache, expected, universe, {key for key, value in source_status.items() if value != "ok"})
+                cache, expected, universe, {key for key in UNIVERSE_MARKETS if source_status.get(key) != "ok"
+                 or universe_meta.get("source_trade_dates", {}).get(key) != expected.isoformat()
+                 or universe_meta.get("source_valid_stock_counts", {}).get(key, 0) < MIN_VALID_UNIVERSE_ROWS})
             universe_meta["cache"] = cache_meta
             if not save:
                 universe.extend(backup)

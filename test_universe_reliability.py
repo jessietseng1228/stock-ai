@@ -1,5 +1,5 @@
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from threading import Event
 from time import monotonic
 from unittest.mock import Mock, patch
@@ -50,7 +50,7 @@ class UniverseReliabilityTests(unittest.TestCase):
 
         response = Mock()
         response.json.return_value = {"date": "20261202", "tables": [{
-            "fields": ["證券代號", "證券名稱", "成交金額"], "data": [["2330", "測試", "200000000"]]
+            "fields": ["證券代號", "證券名稱", "成交金額", "成交股數"], "data": [["2330", "測試", "200000000", "1000000"]]
         }]}
 
         def fetch(url, **kwargs):
@@ -78,6 +78,7 @@ class UniverseReliabilityTests(unittest.TestCase):
         for age in (0, 7, 8, -1):
             with self.subTest(age=age):
                 cache["trade_date"] = str(DAY - timedelta(days=age))
+                cache["sources"] = dict.fromkeys(("twse", "tpex"), cache["trade_date"])
                 rows, info = market._cached_candidates(cache, DAY, [], {"tpex"})
                 self.assertEqual(info["usable"], 0 <= age <= 7)
                 if info["usable"]:
@@ -92,7 +93,7 @@ class UniverseReliabilityTests(unittest.TestCase):
 
         provenance = {"universe": {"source_fetch_status": {"twse": "error", "tpex": "error"},
                                    "complete_live": False}}
-        cache = {"complete": True, "trade_date": str(DAY), "candidates": [
+        cache = {"complete": True, "trade_date": str(DAY), "sources": dict.fromkeys(("twse", "tpex"), str(DAY)), "candidates": [
             {"market": "TWSE", "symbol": "2330", "name": "測試", "turnover": 200000000}]}
         with (patch.object(market, "quote_session", return_value=(DAY, "completed")),
               patch.object(market, "_scan_universe", return_value=([], provenance)),
@@ -142,3 +143,142 @@ class UniverseReliabilityTests(unittest.TestCase):
                                                               return_value={"status": status}):
                     self.assertIn(label, report.build_top5_report())
                     self.assertIn(label, report.build_top5_flex()[2])
+
+
+    def test_market_completeness_rejects_stale_date_small_count_and_bad_final_retry(self):
+        import market_scan as market
+
+        def source(key, rows, actual=DAY, transient=False):
+            def request(counts, status, expected, dates, *, source_errors, timeout):
+                if transient and not calls:
+                    calls.append(True)
+                    source_errors[key] = "ReadTimeout"
+                    return []
+                status[key] = "ok"
+                dates[key] = str(actual)
+                counts[key] = len(rows)
+                return rows
+
+            calls = []
+            return request
+
+        def rows(key):
+            start = 1000 if key == "twse" else 2000
+            return [{"symbol": str(start + index), "name": "測試", "market": market.UNIVERSE_MARKETS[key],
+                     "turnover": 200_000_000, "volume": 100} for index in range(market.MIN_VALID_UNIVERSE_ROWS)]
+
+        twse, tpex = rows("twse"), rows("tpex")
+        for other, actual, transient, complete in (
+            (tpex, DAY, True, True),
+            (tpex, DAY - timedelta(days=1), False, False),
+            (tpex[:1] * len(tpex), DAY, False, False),
+            ([{**tpex[0], "volume": "NaN"}], DAY, True, False),
+        ):
+            with (self.subTest(actual=actual, transient=transient, complete=complete),
+                  patch.object(market, "fetch_twse_quotes", side_effect=source("twse", twse)),
+                  patch.object(market, "fetch_tpex_quotes", side_effect=source("tpex", other, actual, transient))):
+                diagnostics = {}
+                market.get_market_universe(diagnostics, DAY)
+                info = diagnostics["universe"]
+                self.assertEqual(info["complete_live"], complete)
+                if transient:
+                    self.assertEqual(info["source_attempts"]["tpex"][0]["reason"], "ReadTimeout")
+
+    def test_real_parsers_reject_malformed_and_noncommon_payloads(self):
+        import market_scan as market
+
+        for twse_rows, tpex_rows, outcome in (
+            ([["0050", "ETF", 100, 10]],
+             [{"Date": "1151202", "SecuritiesCompanyCode": "0050", "CompanyName": "ETF"}],
+             "no_common_stocks"),
+            ([["2330", "測試", 100]],
+             [{"Date": "1151202", "SecuritiesCompanyCode": "5274", "CompanyName": "測試",
+               "TransactionAmount": "100", "TradingShares": "NaN"}],
+             "invalid_response"),
+        ):
+            def fetch(url, **kwargs):
+                if "twse" in url:
+                    payload = {"date": "20261202", "tables": [{
+                        "fields": ["證券代號", "證券名稱", "成交金額", "成交股數"], "data": twse_rows,
+                    }]}
+                else:
+                    payload = tpex_rows
+                response = Mock()
+                response.json.return_value = payload
+                return response
+
+            with self.subTest(outcome=outcome), patch.object(market.requests, "get", side_effect=fetch):
+                diagnostics = {}
+                self.assertEqual(market.get_market_universe(diagnostics, DAY), [])
+            info = diagnostics["universe"]
+            self.assertEqual(info["source_fetch_status"], dict.fromkeys(("twse", "tpex"), outcome))
+            self.assertEqual(info["source_valid_stock_counts"], {"twse": 0, "tpex": 0})
+            self.assertFalse(info["complete_live"])
+
+    def test_quote_failure_can_write_verified_membership_but_not_snapshot(self):
+        import market_scan as market
+
+        def source(key, start):
+            def fetch(counts, status, expected, dates, **kwargs):
+                status[key] = "ok"
+                dates[key] = str(DAY)
+                counts[key] = market.MIN_VALID_UNIVERSE_ROWS
+                return [{"symbol": str(start + n), "name": "測試", "market": market.UNIVERSE_MARKETS[key],
+                         "turnover": 200_000_000, "volume": 100}
+                        for n in range(market.MIN_VALID_UNIVERSE_ROWS)]
+
+            return fetch
+
+        with (patch.object(market, "quote_session", return_value=(DAY, "completed")),
+              patch.object(market, "fetch_twse_quotes", side_effect=source("twse", 1000)),
+              patch.object(market, "fetch_tpex_quotes", side_effect=source("tpex", 2000)),
+              patch.object(market, "get_completed_ai_learning_history", return_value=[]),
+              patch.object(market, "detect_market_regime", return_value={}),
+              patch.object(market, "_batch_download", return_value=None),
+              patch.object(market, "recover_quote", return_value=[]),
+              patch.object(market, "save_universe_cache") as cache,
+              patch.object(market, "save_market_top5") as publish,
+              patch.object(market, "save_ai_recommend_history") as history):
+            result = market.scan_market_top5(limit=5)
+        cache.assert_called_once()
+        trade_date, rows, source_dates = cache.call_args.args
+        self.assertEqual(trade_date, str(DAY))
+        self.assertEqual(source_dates, dict.fromkeys(("twse", "tpex"), str(DAY)))
+        self.assertEqual(len(rows), market.MIN_VALID_UNIVERSE_ROWS * 2)
+        self.assertTrue(all(set(row) == {"symbol", "name", "market"} for row in rows))
+        self.assertTrue(result["diagnostics"]["universe"]["cache_written"])
+        self.assertFalse(result["diagnostics"]["snapshot_written"])
+        self.assertEqual(result["status"], "insufficient_data")
+        publish.assert_not_called()
+        history.assert_not_called()
+
+    def test_existing_snapshot_cron_skips_run_and_line_uses_snapshot(self):
+        import report
+
+        with (patch("app.market_top5_status", return_value={"scan_date": str(DAY), "has_result": True}),
+              patch("app.get_market_top5", return_value=[]),
+              patch("app.start_top5_scan_run") as start,
+              patch("app.scan_market_top5") as scan,
+              patch.object(report, "get_market_top5", return_value=[]),
+              patch.object(report, "get_market_top5_meta", return_value={"has_result": True}),
+              patch.object(report, "get_top5_scan_run") as journal):
+            result = self.client.get("/scan_top5_cron").get_json()
+            self.assertTrue(result["locked"])
+            self.assertIsNone(result["run_id"])
+            self.assertIn("今日無符合進場條件標的", report.build_top5_flex()[2])
+        start.assert_not_called()
+        scan.assert_not_called()
+        journal.assert_not_called()
+
+    def test_expired_run_is_visible_as_failed_without_database_write(self):
+        import supabase_db
+
+        oldest = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
+        with patch.object(supabase_db, "_scan_state") as db:
+            query = db.table.return_value
+            query.select.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value.execute.return_value.data = [
+                {"run_id": RUN_ID, "status": "running", "started_at": oldest}
+            ]
+            run = supabase_db.get_top5_scan_run(str(DAY))
+            self.assertEqual((run["status"], run["reason"]), ("failed", "lease_expired"))
+            query.update.assert_not_called()
